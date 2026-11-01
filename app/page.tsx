@@ -238,7 +238,6 @@ const emptyExpenseForm: ExpenseFormState = {
 };
 
 type FinanceConfig = {
-  biayaOperasionalPerItem: number;
   persenPutarModal: number;
   persenOwner: number;
   persenTabungan: number;
@@ -249,7 +248,6 @@ type FinanceConfigEntry = FinanceConfig & {
 };
 
 const DEFAULT_FINANCE_CONFIG: FinanceConfig = {
-  biayaOperasionalPerItem: 4000,
   persenPutarModal: 70,
   persenOwner: 20,
   persenTabungan: 10,
@@ -263,7 +261,19 @@ function loadFinanceConfigHistory(): FinanceConfigEntry[] {
     const stored = window.localStorage.getItem(FINANCE_CONFIG_KEY);
     if (!stored) return [];
     const parsed = JSON.parse(stored);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is FinanceConfigEntry => (
+      Boolean(entry)
+      && typeof entry.berlakuMulai === "string"
+      && Number.isFinite(Number(entry.persenPutarModal))
+      && Number.isFinite(Number(entry.persenOwner))
+      && Number.isFinite(Number(entry.persenTabungan))
+    )).map((entry) => ({
+      berlakuMulai: entry.berlakuMulai,
+      persenPutarModal: Number(entry.persenPutarModal),
+      persenOwner: Number(entry.persenOwner),
+      persenTabungan: Number(entry.persenTabungan),
+    }));
   } catch {
     return [];
   }
@@ -1086,8 +1096,8 @@ export default function ThriftHatInventoryApp() {
   const [expenseForm, setExpenseForm] = useState<ExpenseFormState>(emptyExpenseForm);
   const [configHistory, setConfigHistory] = useState<FinanceConfigEntry[]>([]);
   const [financeConfig, setFinanceConfig] = useState<FinanceConfig>(DEFAULT_FINANCE_CONFIG);
-  const [configForm, setConfigForm] = useState<{ biayaOps: string; putar: string; owner: string; tabungan: string }>({
-    biayaOps: "4000", putar: "70", owner: "20", tabungan: "10",
+  const [configForm, setConfigForm] = useState<{ putar: string; owner: string; tabungan: string }>({
+    putar: "70", owner: "20", tabungan: "10",
   });
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1133,11 +1143,12 @@ export default function ThriftHatInventoryApp() {
   // Load finance config from localStorage
   useEffect(() => {
     const history = loadFinanceConfigHistory();
+    // Data browser harus dihidrasi setelah mount agar render server dan render awal client tetap sama.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setConfigHistory(history);
     const cfg = getCurrentConfig(history);
     setFinanceConfig(cfg);
     setConfigForm({
-      biayaOps: String(cfg.biayaOperasionalPerItem),
       putar: String(cfg.persenPutarModal),
       owner: String(cfg.persenOwner),
       tabungan: String(cfg.persenTabungan),
@@ -1153,15 +1164,7 @@ export default function ThriftHatInventoryApp() {
     const availableCount = available.reduce((sum, hat) => sum + hat.stockQuantity, 0);
     const stockValue = available.reduce((sum, hat) => sum + hat.costPrice * hat.stockQuantity, 0);
 
-    // Profit bersih: setiap item sold dihitung pakai config yang berlaku saat item itu terjual
-    const biayaOperasional = sold.reduce((sum, hat) => {
-      const cfg = getConfigForDate(hat.soldAt, configHistory);
-      return sum + cfg.biayaOperasionalPerItem;
-    }, 0);
-    const profitBersih = profit - biayaOperasional;
-
-    // Finance allocation: dihitung per-item sold pakai config yang berlaku saat item terjual
-    // (konsisten dengan biaya operasional per-item yang juga date-aware).
+    // Finance allocation: profit penuh tiap transaksi memakai persentase yang aktif saat terjual.
     // Profit maupun rugi dialokasikan proporsional. Sisa pembulatan masuk Putar Modal.
     let alokasiBeliBaru = 0;
     let alokasiOwner = 0;
@@ -1170,7 +1173,7 @@ export default function ThriftHatInventoryApp() {
       const cfg = getConfigForDate(hat.soldAt, configHistory);
       const itemCost = hat.costPrice;
       const itemRevenue = hat.soldPrice || 0;
-      const itemProfit = itemRevenue - itemCost - cfg.biayaOperasionalPerItem;
+      const itemProfit = itemRevenue - itemCost;
       const ownerItem = Math.round(itemProfit * (cfg.persenOwner / 100));
       const tabunganItem = Math.round(itemProfit * (cfg.persenTabungan / 100));
       const putarItem = itemProfit - ownerItem - tabunganItem;
@@ -1185,6 +1188,7 @@ export default function ThriftHatInventoryApp() {
     const totalCapitalInjection = expenses.filter((e) => e.type === "owner_capital").reduce((sum, e) => sum + e.amount, 0);
     const totalSavingsDeposit = expenses.filter((e) => e.type === "savings_deposit").reduce((sum, e) => sum + e.amount, 0);
     const totalSavingsWithdraw = expenses.filter((e) => e.type === "savings_withdraw").reduce((sum, e) => sum + e.amount, 0);
+    const profitBersih = profit - totalOperational;
 
     // Restock budget: modal barang terjual + 70% profit bersih
     const soldWithDates = sold.filter((hat) => hat.soldAt);
@@ -1284,25 +1288,22 @@ export default function ThriftHatInventoryApp() {
 
     const cashBisnis = putarModal + ownerBal + tabunganBal;
     const totalAsetBisnis = cashBisnis + stockValue;
-    const totalUangKeluar = sudahDiRestock + biayaOperasional + totalOwnerDraw + totalOperational;
-    const nilaiBersihDariModal = modalAwal + profitBersih - totalOperational - totalOwnerDraw;
+    const totalUangKeluar = sudahDiRestock + totalOwnerDraw + totalOperational;
+    const nilaiBersihDariModal = modalAwal + profitBersih - totalOwnerDraw;
     const sisaBudgetRestock = putarModal; // sisa dana yang benar-benar ada untuk restock
     const kelebihanTarik = ownerDebt; // kompat lama: kasbon owner
 
-    // Potensi dobel hitung: ongkos per-item + operasional manual jalan bareng.
-    const adaPotensiDobelOngkos = financeConfig.biayaOperasionalPerItem > 0 && totalOperational > 0;
-
     return {
-      available: availableCount, sold: sold.length, revenue, profit, profitBersih, biayaOperasional,
+      available: availableCount, sold: sold.length, revenue, profit, profitBersih,
       stockValue, costSold, alokasiBeliBaru, alokasiOwner, alokasiTabungan,
       budgetRestock, sudahDiRestock, sisaBudgetRestock, kelebihanTarik, modalAwal,
       totalOwnerDraw, totalOperational, totalCapitalInjection, totalSavingsDeposit, totalSavingsWithdraw,
       putarModal, ownerBal, tabunganBal, ownerDebt, ownerCapital, cashBisnis, totalAsetBisnis,
-      totalUangKeluar, nilaiBersihDariModal, adaPotensiDobelOngkos,
+      totalUangKeluar, nilaiBersihDariModal,
       modalAwalSummary, restockSummary, totalPurchaseSummary,
       ownerDrawDariPutar, ditutupDariTabungan,
     };
-  }, [hats, expenses, financeConfig, configHistory]);
+  }, [hats, expenses, configHistory]);
 
   const availableHats = hats
     .filter((hat) => hat.status === "AVAILABLE" && hat.stockQuantity > 0)
@@ -1334,11 +1335,6 @@ export default function ThriftHatInventoryApp() {
     const revenue = filteredReportHats.reduce((sum, hat) => sum + (hat.soldPrice || 0), 0);
     const cost = filteredReportHats.reduce((sum, hat) => sum + hat.costPrice, 0);
     const grossProfit = revenue - cost;
-    const itemOperationalCost = filteredReportHats.reduce(
-      (sum, hat) => sum + getConfigForDate(hat.soldAt, configHistory).biayaOperasionalPerItem,
-      0,
-    );
-    const profitAfterItemCost = grossProfit - itemOperationalCost;
     const operationalExpense = periodExpenses
       .filter((expense) => expense.type === "operational")
       .reduce((sum, expense) => sum + expense.amount, 0);
@@ -1349,13 +1345,14 @@ export default function ThriftHatInventoryApp() {
 
     return {
       revenue,
-      profitAfterItemCost,
+      grossProfit,
+      netProfit: grossProfit - operationalExpense,
       operationalExpense,
       ownerDraw,
       totalExpense,
-      remaining: profitAfterItemCost - totalExpense,
+      remainingCash: grossProfit - totalExpense,
     };
-  }, [activeReportRange, configHistory, expenses, filteredReportHats]);
+  }, [activeReportRange, expenses, filteredReportHats]);
   const bulkItems = useMemo(() => parseBulkItems(bulkText), [bulkText]);
 
   const modalMasukByDate = useMemo(() => {
@@ -1886,7 +1883,6 @@ export default function ThriftHatInventoryApp() {
     }
 
     const newConfig: FinanceConfig = {
-      biayaOperasionalPerItem: Number(configForm.biayaOps) || 0,
       persenPutarModal: putar,
       persenOwner: owner,
       persenTabungan: tabungan,
@@ -1907,7 +1903,6 @@ export default function ThriftHatInventoryApp() {
   function resetConfig() {
     setFinanceConfig(DEFAULT_FINANCE_CONFIG);
     setConfigForm({
-      biayaOps: String(DEFAULT_FINANCE_CONFIG.biayaOperasionalPerItem),
       putar: String(DEFAULT_FINANCE_CONFIG.persenPutarModal),
       owner: String(DEFAULT_FINANCE_CONFIG.persenOwner),
       tabungan: String(DEFAULT_FINANCE_CONFIG.persenTabungan),
@@ -2835,11 +2830,6 @@ export default function ThriftHatInventoryApp() {
     const revenue = reportHats.reduce((sum, hat) => sum + (hat.soldPrice || 0), 0);
     const cost = reportHats.reduce((sum, hat) => sum + hat.costPrice, 0);
     const profit = revenue - cost;
-    const itemOperationalCost = reportHats.reduce(
-      (sum, hat) => sum + getConfigForDate(hat.soldAt, configHistory).biayaOperasionalPerItem,
-      0,
-    );
-    const profitAfterItemCost = profit - itemOperationalCost;
     const reportExpenses = expenses
       .filter((expense) => range.isAll || (expense.date >= range.start && expense.date <= range.end))
       .filter((expense) => getExpenseMeta(expense.type).direction === "out")
@@ -2847,8 +2837,9 @@ export default function ThriftHatInventoryApp() {
     const operationalExpense = reportExpenses.filter((expense) => expense.type === "operational").reduce((sum, expense) => sum + expense.amount, 0);
     const ownerDraw = reportExpenses.filter((expense) => expense.type === "owner_draw").reduce((sum, expense) => sum + expense.amount, 0);
     const totalExpense = operationalExpense + ownerDraw;
-    const remaining = profitAfterItemCost - totalExpense;
-    const averageProfit = reportHats.length ? profitAfterItemCost / reportHats.length : 0;
+    const netProfit = profit - operationalExpense;
+    const remaining = profit - totalExpense;
+    const averageProfit = reportHats.length ? profit / reportHats.length : 0;
     const logoUrl = `${window.location.origin}${logoSrc}`;
     const reportWindow = window.open("", "_blank", "width=980,height=720");
 
@@ -3126,15 +3117,15 @@ export default function ThriftHatInventoryApp() {
       <h3 class="section-title">Hasil Keuangan Periode</h3>
       <section class="summary">
         <div class="card"><span>Profit Kotor</span><strong>${formatRupiah(profit)}</strong></div>
-        <div class="card"><span>Ongkos Otomatis Item</span><strong>-${formatRupiah(itemOperationalCost)}</strong></div>
-        <div class="card"><span>Profit Setelah Ongkos Item</span><strong>${formatRupiah(profitAfterItemCost)}</strong></div>
-        <div class="card"><span>Pengeluaran Manual</span><strong>-${formatRupiah(totalExpense)}</strong></div>
+        <div class="card"><span>Pengeluaran Operasional</span><strong>-${formatRupiah(operationalExpense)}</strong></div>
+        <div class="card"><span>Profit Bersih</span><strong>${formatRupiah(netProfit)}</strong></div>
+        <div class="card"><span>Owner Draw</span><strong>-${formatRupiah(ownerDraw)}</strong></div>
       </section>
       <section class="summary">
         <div class="card"><span>Operasional Manual</span><strong>${formatRupiah(operationalExpense)}</strong></div>
         <div class="card"><span>Owner Draw</span><strong>${formatRupiah(ownerDraw)}</strong></div>
-        <div class="card result"><span>Sisa Bersih Periode</span><strong class="${remaining < 0 ? "negative" : "strong"}">${remaining < 0 ? "-" : ""}${formatRupiah(Math.abs(remaining))}</strong></div>
-        <div class="card"><span>Margin Bersih</span><strong>${revenue ? ((remaining / revenue) * 100).toFixed(1) : "0.0"}%</strong></div>
+        <div class="card result"><span>Sisa Kas Setelah Owner Draw</span><strong class="${remaining < 0 ? "negative" : "strong"}">${remaining < 0 ? "-" : ""}${formatRupiah(Math.abs(remaining))}</strong></div>
+        <div class="card"><span>Margin Bersih</span><strong>${revenue ? ((netProfit / revenue) * 100).toFixed(1) : "0.0"}%</strong></div>
       </section>
 
       <section class="summary" style="margin-top: 18px;">
@@ -3875,13 +3866,13 @@ export default function ThriftHatInventoryApp() {
                       <Landmark size={18} />
                     </div>
                     <p className={`text-xs font-bold uppercase ${stats.profitBersih >= 0 ? "text-emerald-900" : "text-red-900"}`}>Profit Bersih</p>
-                    <FormulaTooltip formula={`Profit Kotor − total ongkos per-item sesuai konfigurasi pada tanggal penjualan (${formatRupiah(stats.biayaOperasional)})`} />
+                    <FormulaTooltip formula={`Profit Kotor − pengeluaran operasional yang dicatat (${formatRupiah(stats.totalOperational)})`} />
                   </div>
                   <p className={`mt-3 text-3xl font-black ${stats.profitBersih >= 0 ? "text-emerald-700" : "text-red-700"}`}>
                     {formatRupiah(stats.profitBersih)}
                   </p>
                   <p className={`mt-1 text-xs font-medium ${stats.profitBersih >= 0 ? "text-emerald-600" : "text-red-600"}`}>
-                    Setelah total ongkos per-item {formatRupiah(stats.biayaOperasional)}
+                    Setelah pengeluaran operasional {formatRupiah(stats.totalOperational)}
                   </p>
                 </div>
               </div>
@@ -3908,15 +3899,6 @@ export default function ThriftHatInventoryApp() {
                   <h3 className="text-sm font-black uppercase tracking-wide text-slate-500">Posisi Keuangan Bisnis</h3>
                   <FormulaTooltip formula="Kas Likuid = uang yang belum dibelanjakan. Total Aset = Kas Likuid + nilai modal stok AVAILABLE. Restock mengubah kas menjadi stok, jadi mengurangi kas tetapi tidak langsung mengurangi total aset." />
                 </div>
-
-                {stats.adaPotensiDobelOngkos && (
-                  <div className="mb-3 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3">
-                    <Info size={18} className="mt-0.5 shrink-0 text-amber-600" />
-                    <p className="text-xs leading-5 text-amber-800">
-                      <span className="font-bold">Hati-hati dobel hitung ongkos.</span> Kamu pakai ongkos per-item ({formatRupiah(financeConfig.biayaOperasionalPerItem)}/item) DAN mencatat pengeluaran operasional manual. Kalau dua-duanya menutup biaya yang sama (ongkir/iklan/packing), biayanya kehitung dua kali. Kalau operasional sudah dicatat manual, set ongkos per-item ke 0 di menu Konfigurasi.
-                    </p>
-                  </div>
-                )}
 
                 <div className={`rounded-xl border-2 p-5 ${stats.cashBisnis >= 0 ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50"}`}>
                   {/* Saldo utama */}
@@ -3978,7 +3960,7 @@ export default function ThriftHatInventoryApp() {
                     <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
                       <div className="flex items-center gap-1.5">
                         <p className="text-xs font-bold text-violet-700">Nilai Bersih dari Modal</p>
-                        <FormulaTooltip formula="Modal awal + profit bersih − operasional manual − owner draw. Hasilnya sama dengan Kas Likuid + Stok." />
+                        <FormulaTooltip formula="Modal awal + profit bersih − owner draw. Pengeluaran operasional sudah termasuk di profit bersih." />
                       </div>
                       <p className="mt-1 text-lg font-black text-violet-800">{formatRupiah(stats.nilaiBersihDariModal)}</p>
                       <p className="mt-1 text-[11px] font-medium text-violet-600">Rekonsiliasi terhadap modal awal</p>
@@ -4041,7 +4023,7 @@ export default function ThriftHatInventoryApp() {
                   <div className="mt-3 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2.5 text-xs leading-5 text-violet-800">
                     <p className="font-black uppercase">Persamaan Nilai Bersih</p>
                     <p className="mt-1 font-medium">
-                      {formatRupiah(stats.modalAwal)} modal awal + {formatRupiah(stats.profitBersih)} profit bersih − {formatRupiah(stats.totalOperational)} operasional manual − {formatRupiah(stats.totalOwnerDraw)} owner draw = <strong>{formatRupiah(stats.nilaiBersihDariModal)}</strong>
+                      {formatRupiah(stats.modalAwal)} modal awal + {formatRupiah(stats.profitBersih)} profit bersih − {formatRupiah(stats.totalOwnerDraw)} owner draw = <strong>{formatRupiah(stats.nilaiBersihDariModal)}</strong>
                     </p>
                   </div>
 
@@ -4104,15 +4086,11 @@ export default function ThriftHatInventoryApp() {
                         <span className="font-bold text-slate-700">{formatRupiah(stats.sudahDiRestock)}</span>
                       </div>
                       <div className="flex items-center justify-between gap-3 text-xs">
-                        <span className="text-slate-500">Ongkos per-item sesuai tanggal penjualan</span>
-                        <span className="font-bold text-slate-700">{formatRupiah(stats.biayaOperasional)}</span>
-                      </div>
-                      <div className="flex items-center justify-between gap-3 text-xs">
                         <span className="text-slate-500">Owner draw</span>
                         <span className="font-bold text-slate-700">{formatRupiah(stats.totalOwnerDraw)}</span>
                       </div>
                       <div className="flex items-center justify-between gap-3 text-xs">
-                        <span className="text-slate-500">Pengeluaran operasional manual</span>
+                        <span className="text-slate-500">Pengeluaran operasional</span>
                         <span className="font-bold text-slate-700">{formatRupiah(stats.totalOperational)}</span>
                       </div>
                     </div>
@@ -4483,8 +4461,8 @@ export default function ThriftHatInventoryApp() {
 
                 <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
                   <div className="flex items-center justify-between gap-3">
-                    <span className="text-sm font-bold text-slate-600">Total Profit Bersih</span>
-                    <span className="text-lg font-black text-slate-950">{formatRupiah(stats.profitBersih)}</span>
+                    <span className="text-sm font-bold text-slate-600">Total Profit Transaksi yang Dialokasikan</span>
+                    <span className="text-lg font-black text-slate-950">{formatRupiah(stats.profit)}</span>
                   </div>
                   <div className="mt-2 h-3 overflow-hidden rounded-full bg-slate-200">
                     <div className="flex h-full">
@@ -4591,36 +4569,15 @@ export default function ThriftHatInventoryApp() {
               <SectionHeader
                 icon={Settings}
                 title="Pengaturan Keuangan"
-                description="Konfigurasi biaya operasional dan persentase alokasi profit."
+                description="Konfigurasi persentase alokasi profit."
               />
 
-              <div className="grid gap-6 xl:grid-cols-2">
-                {/* Biaya Operasional */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
-                  <h4 className="text-sm font-black text-slate-700">Biaya Operasional per Item</h4>
-                  <p className="mt-1 text-xs leading-5 text-slate-500">
-                    Biaya packing, ongkir, atau operasional lain yang dikenakan per item terjual. Akan otomatis mengurangi profit kotor.
-                  </p>
-                  <label className="mt-4 grid gap-2 text-sm font-semibold text-slate-700">
-                    Nominal (Rp)
-                    <input
-                      value={configForm.biayaOps}
-                      onChange={(event) => setConfigForm((c) => ({ ...c, biayaOps: event.target.value.replace(/[^0-9]/g, "") }))}
-                      placeholder="4000"
-                      inputMode="numeric"
-                      className="h-11 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-cyan-500 focus:ring-4 focus:ring-cyan-100"
-                    />
-                  </label>
-                  <p className="mt-2 text-xs text-slate-400">
-                    Saat ini: <span className="font-bold text-slate-700">{formatRupiah(financeConfig.biayaOperasionalPerItem)}</span> per item
-                  </p>
-                </div>
-
+              <div className="grid gap-6">
                 {/* Persentase Alokasi */}
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
                   <h4 className="text-sm font-black text-slate-700">Persentase Alokasi Profit</h4>
                   <p className="mt-1 text-xs leading-5 text-slate-500">
-                    Pembagian profit bersih ke 3 pos. Total harus 100%.
+                    Pembagian keuntungan setiap transaksi ke 3 pos. Total harus 100%.
                   </p>
                   <div className="mt-4 grid gap-3">
                     <label className="grid gap-2 text-sm font-semibold text-slate-700">
@@ -4689,10 +4646,6 @@ export default function ThriftHatInventoryApp() {
                 <h4 className="text-sm font-black text-slate-700">Preview Pengaturan Baru</h4>
                 <div className="mt-3 grid gap-2 text-sm">
                   <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
-                    <span className="font-medium text-slate-500">Biaya operasional</span>
-                    <span className="font-bold text-slate-950">{formatRupiah(Number(configForm.biayaOps) || 0)} / item</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
                     <span className="font-medium text-slate-500">Alokasi putar modal</span>
                     <span className="font-bold text-cyan-700">{configForm.putar || 0}%</span>
                   </div>
@@ -4732,7 +4685,7 @@ export default function ThriftHatInventoryApp() {
                         <div>
                           <p className="text-sm font-bold text-slate-950">Berlaku mulai {formatDisplayDate(entry.berlakuMulai)}</p>
                           <p className="mt-1 text-xs font-medium text-slate-400">
-                            Ongkos {formatRupiah(entry.biayaOperasionalPerItem)}/item • Alokasi {entry.persenPutarModal}/{entry.persenOwner}/{entry.persenTabungan}
+                            Alokasi {entry.persenPutarModal}/{entry.persenOwner}/{entry.persenTabungan}
                           </p>
                         </div>
                         {index === 0 && (
@@ -4855,20 +4808,21 @@ export default function ThriftHatInventoryApp() {
                     <p className="mt-2 text-xl font-black text-slate-950">{formatRupiah(reportFinanceSummary.revenue)}</p>
                   </div>
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-                    <p className="text-xs font-bold uppercase text-emerald-700">Profit Setelah Ongkos Item</p>
-                    <p className="mt-2 text-xl font-black text-emerald-800">{formatRupiah(reportFinanceSummary.profitAfterItemCost)}</p>
+                    <p className="text-xs font-bold uppercase text-emerald-700">Profit Bersih</p>
+                    <p className="mt-2 text-xl font-black text-emerald-800">{formatRupiah(reportFinanceSummary.netProfit)}</p>
+                    <p className="mt-1 text-xs font-medium text-emerald-700">Kotor {formatRupiah(reportFinanceSummary.grossProfit)} − operasional {formatRupiah(reportFinanceSummary.operationalExpense)}</p>
                   </div>
                   <div className="rounded-xl border border-red-200 bg-red-50 p-4">
                     <p className="text-xs font-bold uppercase text-red-700">Pengeluaran Periode</p>
                     <p className="mt-2 text-xl font-black text-red-800">-{formatRupiah(reportFinanceSummary.totalExpense)}</p>
                     <p className="mt-1 text-xs font-medium text-red-700">Operasional {formatRupiah(reportFinanceSummary.operationalExpense)} · Owner {formatRupiah(reportFinanceSummary.ownerDraw)}</p>
                   </div>
-                  <div className={`rounded-xl border p-4 ${reportFinanceSummary.remaining >= 0 ? "border-cyan-200 bg-cyan-50" : "border-red-300 bg-red-50"}`}>
-                    <p className={`text-xs font-bold uppercase ${reportFinanceSummary.remaining >= 0 ? "text-cyan-700" : "text-red-700"}`}>Sisa Bersih Periode</p>
-                    <p className={`mt-2 text-xl font-black ${reportFinanceSummary.remaining >= 0 ? "text-cyan-900" : "text-red-900"}`}>
-                      {reportFinanceSummary.remaining < 0 ? "-" : ""}{formatRupiah(Math.abs(reportFinanceSummary.remaining))}
+                  <div className={`rounded-xl border p-4 ${reportFinanceSummary.remainingCash >= 0 ? "border-cyan-200 bg-cyan-50" : "border-red-300 bg-red-50"}`}>
+                    <p className={`text-xs font-bold uppercase ${reportFinanceSummary.remainingCash >= 0 ? "text-cyan-700" : "text-red-700"}`}>Sisa Kas Setelah Owner Draw</p>
+                    <p className={`mt-2 text-xl font-black ${reportFinanceSummary.remainingCash >= 0 ? "text-cyan-900" : "text-red-900"}`}>
+                      {reportFinanceSummary.remainingCash < 0 ? "-" : ""}{formatRupiah(Math.abs(reportFinanceSummary.remainingCash))}
                     </p>
-                    <p className="mt-1 text-xs font-medium text-slate-500">Profit setelah ongkos − pengeluaran</p>
+                    <p className="mt-1 text-xs font-medium text-slate-500">Profit bersih − owner draw</p>
                   </div>
                 </div>
 
