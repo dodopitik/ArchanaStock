@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { createStockReport, stockDuration, type StockReportHat } from "../lib/stock-report";
+
+assert.equal(stockDuration("2024-02-28", "2024-03-01"), 2);
+assert.equal(stockDuration("2024-02-30", "2024-03-01"), null);
+assert.equal(stockDuration("2024-03-01", "2024-02-28"), null);
+assert.equal(stockDuration("2024-01-01", null), null);
+const available: StockReportHat = { code: "A", name: '=SUM(1,2)', costPrice: 100, stockQuantity: 3, status: "AVAILABLE", soldPrice: null, platform: "", boughtAt: "2024-01-01", soldAt: null };
+const sold: StockReportHat = { ...available, code: "B", name: 'Topi "bagus"', stockQuantity: 0, status: "SOLD", soldPrice: 150, platform: "Online", soldAt: "2024-01-11" };
+const report = createStockReport([sold, available, { ...available, code: "C", stockQuantity: 0 }], "2024-03-15");
+assert.ok(report.startsWith("\ufeff"));
+assert.match(report, /"Stok tersedia","3","Unit","1 produk"/);
+assert.match(report, /"Nilai modal stok","300","Rp"/);
+assert.match(report, /"Total terjual","1","Unit","1 unit terjual dalam 0-30 hari"/);
+assert.match(report, /"Omzet penjualan","150","Rp"/);
+assert.match(report, /"Rata-rata durasi jual","10","Hari"/);
+assert.match(report, /"1","Tersedia","A","'=SUM\(1,2\)","3","2024-01-01","","74","Stok lama \/ mandek"/);
+assert.match(report, /"2","Terjual","B","Topi ""bagus""","1","2024-01-01","2024-01-11","10","Cepat terjual","100","150","50","Online"/);
+assert.ok(!report.includes('"Tersedia","C"'));
+console.log("Stock report tests passed");

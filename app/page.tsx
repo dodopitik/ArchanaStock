@@ -45,6 +45,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import { createStockReport } from "@/lib/stock-report";
 
 type HatStatus = "AVAILABLE" | "SOLD";
 type ViewKey = "dashboard" | "add" | "stock" | "users" | "reports" | "finance" | "config";
@@ -3579,6 +3580,27 @@ export default function ThriftHatInventoryApp() {
                   </div>
                 }
               />
+
+              <div className="mb-5 flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-bold text-slate-900">Laporan stok dan penjualan</p>
+                  <p className="mt-1 text-xs leading-5 text-slate-500">Unduh data untuk analisis stok cepat keluar, stok mandek, dan penjualan.</p>
+                </div>
+                <Button variant="secondary" disabled={dataLoading || !hats.length} onClick={() => {
+                  const today = new Date().toLocaleDateString("sv-SE");
+                  const file = new Blob([createStockReport(hats, today)], { type: "text/csv;charset=utf-8" });
+                  const url = URL.createObjectURL(file);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = `laporan-stok-${today}.csv`;
+                  document.body.appendChild(link);
+                  link.click();
+                  link.remove();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }} className="w-full shrink-0 sm:w-auto">
+                  <ArrowDownCircle size={16} /> Unduh Laporan CSV
+                </Button>
+              </div>
 
               <div className={stockGridClass}>
                 {availableHats.map((hat) => (
