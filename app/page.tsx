@@ -46,6 +46,9 @@ import {
 } from "lucide-react";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 import { createStockReport } from "@/lib/stock-report";
+import { fetchCompleteData } from "@/lib/complete-data";
+import { summarizeFinancialData } from "@/lib/financial-summary";
+import { inventoryCode } from "@/lib/inventory-identity";
 
 type HatStatus = "AVAILABLE" | "SOLD";
 type ViewKey = "dashboard" | "add" | "stock" | "users" | "reports" | "finance" | "config";
@@ -661,15 +664,13 @@ function MetricCard({ icon: Icon, label, value, helper }: { icon: LucideIcon; la
   return (
     <Panel className="p-5">
       <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-slate-500">{label}</p>
-          <p className="mt-2 break-words text-[clamp(1.15rem,2vw,1.5rem)] font-bold leading-tight text-slate-950">{value}</p>
-          <p className="mt-1 text-xs text-slate-400">{helper}</p>
-        </div>
+        <p className="min-w-0 text-sm font-medium text-slate-500">{label}</p>
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-cyan-50 text-cyan-700">
           <Icon size={20} />
         </div>
       </div>
+      <p className="mt-2 break-words text-[clamp(1.15rem,2vw,1.5rem)] font-bold leading-tight text-slate-950">{value}</p>
+      <p className="mt-1 text-xs text-slate-400">{helper}</p>
     </Panel>
   );
 }
@@ -1107,6 +1108,10 @@ export default function ThriftHatInventoryApp() {
   const [canManageReportActions, setCanManageReportActions] = useState(false);
   const [loading, setLoading] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
+  const [dataReady, setDataReady] = useState(!isSupabaseConfigured);
+  const [dataError, setDataError] = useState("");
+  const [dataCheckedAt, setDataCheckedAt] = useState<string | null>(null);
+  const dataRequestRef = useRef({ id: 0, controller: null as AbortController | null });
   const [message, setMessage] = useState("");
   const [dbMessage, setDbMessage] = useState(isSupabaseConfigured ? "Menunggu login Supabase." : "Mode demo lokal.");
   const [savingAction, setSavingAction] = useState<"single" | "bulk" | "sold" | "sold-print" | "edit" | "user" | "report-edit" | "report-cancel" | null>(null);
@@ -1127,6 +1132,7 @@ export default function ThriftHatInventoryApp() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
 
   const supabase = useMemo(() => getSupabaseClient(), []);
+  const canUseFinancialData = !supabase || (dataReady && !dataLoading && !dataError);
 
   useEffect(() => {
     let lastScrollY = window.scrollY;
@@ -1532,32 +1538,6 @@ export default function ThriftHatInventoryApp() {
         ? "grid grid-cols-2 gap-3"
         : "grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4";
 
-  const loadHats = useCallback(async () => {
-    if (!supabase) return;
-    setDataLoading(true);
-
-    const token = await getAccessToken(supabase);
-    if (!token) {
-      setDbMessage("Login Supabase dulu untuk memuat stok.");
-      setDataLoading(false);
-      return;
-    }
-
-    const response = await fetch("/api/hats", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const result = await response.json();
-
-    if (!response.ok) {
-      setDbMessage(`Database error: ${result.error || "Server error"}`);
-    } else {
-      setHats((result.hats || []).map((row: DbHat) => mapDbHat(row)));
-      setDbMessage("Tersambung ke Supabase.");
-    }
-
-    setDataLoading(false);
-  }, [supabase]);
-
   const loadUsers = useCallback(async () => {
     if (!supabase) return;
 
@@ -1578,28 +1558,61 @@ export default function ThriftHatInventoryApp() {
     setUsers((result.users || []).map((row: ApiManagedUser) => mapApiManagedUser(row)));
   }, [supabase]);
 
-  const loadExpenses = useCallback(async () => {
-    if (!supabase) return;
-
-    const token = await getAccessToken(supabase);
-    if (!token) return;
-
-    const response = await fetch("/api/expenses", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const result = await response.json();
-
-    if (!response.ok) return;
-
-    setExpenses((result.expenses || []).map((row: DbExpense) => mapDbExpense(row)));
-  }, [supabase]);
-
   const refreshData = useCallback(async () => {
-    if (!supabase) return;
+    if (!supabase) return null;
+    dataRequestRef.current.controller?.abort();
+    const controller = new AbortController();
+    const id = dataRequestRef.current.id + 1;
+    dataRequestRef.current = { id, controller };
+    setDataReady(false);
+    setDataError("");
     setDataLoading(true);
-    await Promise.all([loadHats(), loadUsers(), loadExpenses()]);
-    setDataLoading(false);
-  }, [loadHats, loadUsers, loadExpenses, supabase]);
+    try {
+      const token = await getAccessToken(supabase);
+      if (!token) throw new Error("Sesi login berakhir. Silakan login kembali.");
+      const loadedHats = await fetchCompleteData<DbHat>("/api/hats", "hats", token, controller.signal);
+      const loadedExpenses = await fetchCompleteData<DbExpense>("/api/expenses", "expenses", token, controller.signal, loadedHats.snapshotAt);
+      summarizeFinancialData(loadedHats.rows, loadedExpenses.rows);
+      if (dataRequestRef.current.id !== id || controller.signal.aborted) return null;
+      const snapshot = { hats: loadedHats.rows, expenses: loadedExpenses.rows, snapshotAt: loadedHats.snapshotAt };
+      // Commit both collections together, only after every page has been verified.
+      setHats(snapshot.hats.map(mapDbHat).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "") || b.id.localeCompare(a.id)));
+      setExpenses(snapshot.expenses.map(mapDbExpense).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)));
+      setDataCheckedAt(snapshot.snapshotAt);
+      setDataReady(true);
+      setDbMessage(`${loadedHats.total} data barang dan ${loadedExpenses.total} pengeluaran dimuat lengkap.`);
+      void loadUsers().catch(() => setDbMessage("Data keuangan lengkap. Daftar user gagal dimuat; coba Refresh."));
+      return snapshot;
+    } catch (error) {
+      if (dataRequestRef.current.id === id && !controller.signal.aborted) {
+        const message = error instanceof Error ? error.message : "Gagal memuat seluruh data.";
+        setDataError(message);
+        setDbMessage(message);
+      }
+      return null;
+    } finally {
+      if (dataRequestRef.current.id === id) setDataLoading(false);
+    }
+  }, [loadUsers, supabase]);
+
+  async function downloadDataBackup() {
+    const snapshot = supabase ? await refreshData() : null;
+    if (supabase && !snapshot) return;
+    const file = new Blob([JSON.stringify({
+      format: "archana-stock-backup", version: 1, exportedAt: new Date().toISOString(),
+      snapshotAt: snapshot?.snapshotAt, complete: true,
+      counts: { hats: snapshot?.hats.length ?? hats.length, expenses: snapshot?.expenses.length ?? expenses.length },
+      summary: snapshot ? summarizeFinancialData(snapshot.hats, snapshot.expenses) : undefined,
+      hats: snapshot?.hats || hats, expenses: snapshot?.expenses || expenses,
+      financeConfigHistory: configHistory,
+    }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `archana-caps-backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
   async function handleAuth() {
     setMessage("");
@@ -1686,6 +1699,13 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function logout() {
+    dataRequestRef.current.controller?.abort();
+    dataRequestRef.current.id++;
+    setDataReady(false);
+    setDataLoading(false);
+    setDataError("");
+    setDataCheckedAt(null);
+    setExpenses([]);
     if (supabase) await supabase.auth.signOut();
     window.localStorage.removeItem("archana-caps-demo-user");
     setCurrentUser(null);
@@ -1727,6 +1747,14 @@ export default function ThriftHatInventoryApp() {
         setCurrentUser(null);
         setCanManageUserMenu(false);
         setCanManageReportActions(false);
+        dataRequestRef.current.controller?.abort();
+        dataRequestRef.current.id++;
+        setHats([]);
+        setExpenses([]);
+        setDataReady(false);
+        setDataLoading(false);
+        setDataError("");
+        setDataCheckedAt(null);
         return;
       }
       if (session.user.app_metadata?.status === "INACTIVE") {
@@ -1803,6 +1831,7 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function addExpense() {
+    if (!canUseFinancialData) return;
     if (!expenseForm.label.trim() || !expenseForm.amount) return;
 
     const payload = {
@@ -1845,9 +1874,13 @@ export default function ThriftHatInventoryApp() {
 
     setExpenseForm(emptyExpenseForm);
     setDbMessage(`Pengeluaran "${payload.label}" tercatat.`);
+    if (supabase) await refreshData();
   }
 
   async function deleteExpense(id: string) {
+    if (!canUseFinancialData || !canManageReportActions) return;
+    const expense = expenses.find((item) => item.id === id);
+    if (!expense || !window.confirm(`Hapus pengeluaran ${expense.label} sebesar ${formatRupiah(expense.amount)}?`)) return;
     if (supabase && !id.startsWith("local-")) {
       const token = await getAccessToken(supabase);
       if (!token) {
@@ -1869,6 +1902,7 @@ export default function ThriftHatInventoryApp() {
     }
 
     setExpenses((current) => current.filter((e) => e.id !== id));
+    if (supabase) await refreshData();
     setDbMessage("Pengeluaran dihapus.");
   }
 
@@ -2080,10 +2114,11 @@ export default function ThriftHatInventoryApp() {
     }
   }
 
-  function makeHat(item: BulkItem, index: number, image: string | null = null): Hat {
+  function makeHat(item: BulkItem, image: string | null = null): Hat {
+    const id = makeLocalId();
     return {
-      id: makeLocalId(),
-      code: `HT${String(hats.length + index + 1).padStart(4, "0")}`,
+      id,
+      code: inventoryCode(id),
       name: item.name,
       costPrice: item.costPrice,
       stockQuantity: item.stockQuantity,
@@ -2099,11 +2134,12 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function addHats(items: BulkItem[], image: string | null = null, images: string[] = []) {
+    if (!canUseFinancialData) return false;
     if (!items.length) return false;
     // If images array is provided, map each item to corresponding image
     const newHats = items.map((item, index) => {
       const itemImage = images.length > 0 ? (images[index] || null) : image;
-      return makeHat(item, index, itemImage);
+      return makeHat(item, itemImage);
     });
 
     if (supabase) {
@@ -2147,6 +2183,7 @@ export default function ThriftHatInventoryApp() {
       setHats((current) => [...newHats, ...current]);
     }
 
+    if (supabase) await refreshData();
     return true;
   }
 
@@ -2380,6 +2417,7 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function markAsSold(shouldPrintReceipt = false) {
+    if (!canUseFinancialData) return;
     if (!soldModal || !soldPrice || soldModal.stockQuantity < 1) return;
     setSavingAction(shouldPrintReceipt ? "sold-print" : "sold");
 
@@ -2442,9 +2480,11 @@ export default function ThriftHatInventoryApp() {
     if (shouldPrintReceipt) {
       printReceipt(soldHat);
     }
+    if (supabase) await refreshData();
   }
 
   async function deleteHat(hat: Hat) {
+    if (!canUseFinancialData || !canManageReportActions) return;
     const confirmed = window.confirm(`Hapus ${hat.code} - ${hat.name} dari stok?`);
     if (!confirmed) return;
 
@@ -2478,6 +2518,7 @@ export default function ThriftHatInventoryApp() {
     setHats((current) => current.filter((item) => item.id !== hat.id));
     setDbMessage(`${hat.code} dihapus dari stok.`);
     setDeletingId(null);
+    if (supabase) await refreshData();
   }
 
   function openEditModal(hat: Hat) {
@@ -2491,6 +2532,7 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function saveEditedHat() {
+    if (!canUseFinancialData) return;
     if (!editModal || !editForm.name.trim() || !editForm.costPrice) return;
 
     setSavingAction("edit");
@@ -2540,6 +2582,7 @@ export default function ThriftHatInventoryApp() {
     setEditModal(null);
     setEditForm(emptyForm);
     setSavingAction(null);
+    if (supabase) await refreshData();
   }
 
   function openReportEditModal(hat: Hat) {
@@ -2557,6 +2600,7 @@ export default function ThriftHatInventoryApp() {
   }
 
   async function saveReportEdit() {
+    if (!canUseFinancialData) return;
     if (!reportEditModal || !reportForm.soldPrice || !reportForm.soldAt) return;
     if (!canManageReportActions) {
       setDbMessage("Hanya Owner yang bisa mengubah laporan SOLD.");
@@ -2612,9 +2656,11 @@ export default function ThriftHatInventoryApp() {
     setReportEditModal(null);
     setReportForm(emptyReportForm);
     setSavingAction(null);
+    if (supabase) await refreshData();
   }
 
   async function cancelReportSale(hat: Hat) {
+    if (!canUseFinancialData) return;
     if (!canManageReportActions) {
       setDbMessage("Hanya Owner yang bisa menghapus laporan SOLD.");
       return;
@@ -2684,6 +2730,7 @@ export default function ThriftHatInventoryApp() {
     });
     setDbMessage(`Retur ${hat.code} berhasil. Stok bertambah 1 dan transaksi dihapus dari laporan.`);
     setSavingAction(null);
+    if (supabase) await refreshData();
   }
 
   function startEditUser(user: ManagedUser) {
@@ -2822,6 +2869,10 @@ export default function ThriftHatInventoryApp() {
   }
 
   function printSalesReport(period: ReportPeriod, rangeOverride?: ReportRange) {
+    if (!canUseFinancialData) {
+      setDbMessage("Tunggu sampai seluruh data selesai dimuat sebelum mencetak laporan.");
+      return;
+    }
     const range = rangeOverride || getReportRange(period, reportDate, reportMonth);
     const normalizedQuery = reportQuery.trim().toLowerCase();
     const reportHats = soldHats
@@ -2988,6 +3039,7 @@ export default function ThriftHatInventoryApp() {
         padding: 9px 8px;
         vertical-align: top;
       }
+      td strong { overflow-wrap: anywhere; }
       td span {
         display: block;
         margin-top: 3px;
@@ -3077,6 +3129,8 @@ export default function ThriftHatInventoryApp() {
         <div>
           <h2>${escapeHtml(range.title)}</h2>
           <div class="period">${escapeHtml(range.subtitle)}</div>
+          ${normalizedQuery ? `<div class="meta">Filter pencarian: ${escapeHtml(reportQuery.trim())}</div>` : ""}
+          ${dataCheckedAt ? `<div class="meta">Data diperiksa ${escapeHtml(new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(dataCheckedAt)))}. ${reportHats.length} dari ${soldHats.length} penjualan pada cakupan laporan ini.</div>` : ""}
         </div>
         <div class="printed">Dicetak<br />${escapeHtml(new Intl.DateTimeFormat("id-ID", { dateStyle: "full", timeStyle: "short" }).format(new Date()))}</div>
       </section>
@@ -3272,7 +3326,7 @@ export default function ThriftHatInventoryApp() {
         </div>
       </header>
 
-      <div className="mx-auto grid w-full max-w-7xl gap-4 p-3 pt-28 sm:p-4 sm:pt-28 md:gap-5 md:p-6 md:pt-28 lg:grid-cols-[260px_minmax(0,1fr)] lg:pt-6">
+      <div className="mx-auto grid w-full max-w-7xl gap-4 p-3 pt-32 sm:p-4 sm:pt-32 md:gap-5 md:p-6 md:pt-32 lg:grid-cols-[260px_minmax(0,1fr)] lg:pt-6">
         <aside className="hidden h-fit rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:sticky lg:top-6 lg:block">
           <div className="grid gap-3 border-b border-slate-100 pb-4">
             <Image src={logoSrc} alt={storeName} width={220} height={160} className="h-auto w-36 object-contain" priority />
@@ -3318,6 +3372,19 @@ export default function ThriftHatInventoryApp() {
         </aside>
 
         <main className="min-w-0 space-y-5">
+          {!canUseFinancialData ? (
+            <Panel className="p-6" >
+              <div role={dataError ? "alert" : "status"} aria-live="polite">
+                <h2 className="text-lg font-black text-slate-950">{dataError ? "Data belum berhasil dimuat lengkap" : "Memuat dan memeriksa seluruh data"}</h2>
+                <p className="mt-2 text-sm text-slate-600">{dataError || "Stok, penjualan, dan pengeluaran sedang disiapkan. Laporan tersedia setelah pemeriksaan selesai."}</p>
+                {dataError && <Button variant="secondary" className="mt-4" onClick={() => void refreshData()}>Coba muat ulang</Button>}
+              </div>
+            </Panel>
+          ) : <>
+          {dataCheckedAt && <p className="text-xs text-slate-500" role="status">Data lengkap diperiksa {new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(dataCheckedAt))}. Gunakan Refresh untuk melihat perubahan dari perangkat lain.</p>}
+          {canManageReportActions && <Button variant="secondary" onClick={() => void downloadDataBackup()} disabled={!canUseFinancialData}>
+            <ArrowDownCircle size={16} /> Unduh Cadangan Lengkap
+          </Button>}
           {(activeView === "dashboard" || activeView === "reports") && (
             <>
               <motion.section
@@ -3586,7 +3653,8 @@ export default function ThriftHatInventoryApp() {
                   <p className="text-sm font-bold text-slate-900">Laporan stok dan penjualan</p>
                   <p className="mt-1 text-xs leading-5 text-slate-500">Unduh data untuk analisis stok cepat keluar, stok mandek, dan penjualan.</p>
                 </div>
-                <Button variant="secondary" disabled={dataLoading || !hats.length} onClick={() => {
+                <Button variant="secondary" disabled={!canUseFinancialData || !hats.length} onClick={() => {
+                  if (!canUseFinancialData) return;
                   const today = new Date().toLocaleDateString("sv-SE");
                   const file = new Blob([createStockReport(hats, today)], { type: "text/csv;charset=utf-8" });
                   const url = URL.createObjectURL(file);
@@ -3635,7 +3703,7 @@ export default function ThriftHatInventoryApp() {
                           {stockView === "list" && <StatusBadge status={hat.status} />}
                         </div>
                         <div className="mt-2 flex flex-wrap gap-2 text-xs font-semibold text-slate-500">
-                          <span className="rounded-full bg-slate-100 px-3 py-1">{hat.code}</span>
+                          <span className="max-w-full break-all rounded-full bg-slate-100 px-3 py-1">{hat.code}</span>
                           <span className="rounded-full bg-slate-100 px-3 py-1">Modal: {formatRupiah(hat.costPrice)}</span>
                           <span className="rounded-full bg-cyan-50 px-3 py-1 text-cyan-700">Jumlah stok: {hat.stockQuantity}</span>
                         </div>
@@ -3665,8 +3733,8 @@ export default function ThriftHatInventoryApp() {
                       <Button
                         variant="secondary"
                         onClick={() => void deleteHat(hat)}
-                        disabled={deletingId === hat.id}
-                        title="Hapus item"
+                        disabled={!canManageReportActions || deletingId === hat.id}
+                        title={canManageReportActions ? "Hapus item" : "Hanya Owner yang bisa menghapus stok"}
                         aria-label={`Hapus ${hat.name}`}
                         className={stockView === "list" ? "h-10 w-full px-3" : "h-9 w-full px-2 text-xs"}
                       >
@@ -4270,6 +4338,7 @@ export default function ThriftHatInventoryApp() {
                                 <button
                                   type="button"
                                   onClick={() => void deleteExpense(expense.id)}
+                                  disabled={!canManageReportActions}
                                   className="grid h-8 w-8 place-items-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                                   title="Hapus"
                                   aria-label={`Hapus ${expense.label}`}
@@ -4322,6 +4391,7 @@ export default function ThriftHatInventoryApp() {
                                     <button
                                       type="button"
                                       onClick={() => void deleteExpense(expense.id)}
+                                      disabled={!canManageReportActions}
                                       className="grid h-8 w-8 place-items-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                                       title="Hapus"
                                       aria-label={`Hapus ${expense.label}`}
@@ -4853,7 +4923,7 @@ export default function ThriftHatInventoryApp() {
                     <article key={hat.id} className="rounded-xl border border-slate-200 bg-white p-4">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-slate-400">{hat.code}</p>
+                          <p className="break-all text-xs font-bold text-slate-400">{hat.code}</p>
                           <h3 className="mt-1 line-clamp-2 font-black leading-snug text-slate-950">{hat.name}</h3>
                           <p className="mt-1 text-xs font-semibold text-slate-400">{hat.platform || "-"}</p>
                           <p className="mt-1 text-xs font-bold text-cyan-700">{formatSaleDateTime(hat)}</p>
@@ -4921,7 +4991,7 @@ export default function ThriftHatInventoryApp() {
                     <tbody className="divide-y divide-slate-100 bg-white">
                       {filteredReportHats.map((hat) => (
                         <tr key={hat.id}>
-                          <td className="px-4 py-4 font-semibold text-slate-500">{hat.code}</td>
+                          <td className="max-w-40 break-all px-4 py-4 font-semibold text-slate-500">{hat.code}</td>
                           <td className="px-4 py-4">
                             <p className="font-bold text-slate-950">{hat.name}</p>
                             <p className="mt-1 text-xs text-slate-400">{hat.platform || "-"}</p>
@@ -4967,6 +5037,7 @@ export default function ThriftHatInventoryApp() {
               </Panel>
             </>
           )}
+          </>}
         </main>
       </div>
 

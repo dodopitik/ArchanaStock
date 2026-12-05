@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "tsx --test scripts/*.test.ts",
+    "data:backup": "tsx scripts/backup-data.ts",
+    "data:verify": "tsx scripts/backup-data.ts --verify-only"
   },
   "dependencies": {
     "@radix-ui/react-tabs": "^1.1.21",

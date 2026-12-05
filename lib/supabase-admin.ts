@@ -46,7 +46,7 @@ export function isOwner(user: Awaited<ReturnType<typeof getWorkspace>>["requeste
 export function parseStockQuantity(value: unknown) {
   if (value === "" || value === null || value === undefined) return 1;
   const quantity = Number(value);
-  return Number.isInteger(quantity) && quantity >= 0 ? quantity : null;
+  return Number.isSafeInteger(quantity) && quantity >= 0 && quantity <= 2147483647 ? quantity : null;
 }
 
 const STORAGE_BUCKET = "product-images";

@@ -1,56 +1,17 @@
-import { createClient } from "@supabase/supabase-js";
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabasePublishableKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-function jsonError(message: string, status = 400) {
-  return Response.json({ error: message }, { status });
-}
-
-function getClients() {
-  if (!supabaseUrl || !supabasePublishableKey || !supabaseServiceRoleKey) {
-    return null;
-  }
-
-  return {
-    authClient: createClient(supabaseUrl, supabasePublishableKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    }),
-    adminClient: createClient(supabaseUrl, supabaseServiceRoleKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    }),
-  };
-}
-
-async function getWorkspace(request: Request) {
-  const clients = getClients();
-  if (!clients) return { error: "SUPABASE_SERVICE_ROLE_KEY belum disiapkan.", workspaceUserId: null, adminClient: null };
-
-  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  if (!token) return { error: "Sesi login tidak ditemukan.", workspaceUserId: null, adminClient: null };
-
-  const { data, error } = await clients.authClient.auth.getUser(token);
-  if (error || !data.user) return { error: "Sesi login tidak valid.", workspaceUserId: null, adminClient: null };
-  if (data.user.app_metadata?.status === "INACTIVE") return { error: "User ini sedang nonaktif.", workspaceUserId: null, adminClient: null };
-
-  const workspaceUserId = String(data.user.app_metadata?.created_by || data.user.id);
-  return { error: null, workspaceUserId, adminClient: clients.adminClient };
-}
+import { PRIVATE_DATA_HEADERS, readWorkspaceResponse } from "@/lib/workspace-data";
+import { getWorkspace, jsonError, isOwner } from "@/lib/supabase-admin";
+import { validDate } from "@/lib/hat-guards";
 
 export async function GET(request: Request) {
   const { error: authError, workspaceUserId, adminClient } = await getWorkspace(request);
   if (authError || !workspaceUserId || !adminClient) return jsonError(authError || "Unauthorized", 401);
 
-  const { data, error } = await adminClient
-    .from("expenses")
-    .select("*")
-    .eq("user_id", workspaceUserId)
-    .order("expense_date", { ascending: false });
-
-  if (error) return jsonError(error.message);
-
-  return Response.json({ expenses: data || [] });
+  try {
+    const result = await readWorkspaceResponse(adminClient, "expenses", workspaceUserId, new URL(request.url).searchParams);
+    return Response.json(result, { headers: PRIVATE_DATA_HEADERS });
+  } catch (error) {
+    return jsonError(error instanceof Error ? error.message : "Gagal memuat pengeluaran lengkap.", 503);
+  }
 }
 
 export async function POST(request: Request) {
@@ -65,7 +26,8 @@ export async function POST(request: Request) {
   const expenseDate = String(body.expense_date || new Date().toLocaleDateString("sv-SE"));
 
   if (!label) return jsonError("Keterangan pengeluaran wajib diisi.");
-  if (!amount || amount <= 0) return jsonError("Jumlah pengeluaran harus lebih dari 0.");
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 2147483647) return jsonError("Jumlah pengeluaran harus bilangan rupiah bulat lebih dari 0.");
+  if (!validDate(expenseDate)) return jsonError("Tanggal pengeluaran tidak valid.");
 
   const { data, error } = await adminClient
     .from("expenses")
@@ -79,8 +41,9 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
-  const { error: authError, workspaceUserId, adminClient } = await getWorkspace(request);
+  const { error: authError, workspaceUserId, adminClient, requester } = await getWorkspace(request);
   if (authError || !workspaceUserId || !adminClient) return jsonError(authError || "Unauthorized", 401);
+  if (!isOwner(requester)) return jsonError("Hanya Owner yang bisa menghapus pengeluaran.", 403);
 
   const { id } = await request.json();
   if (!id) return jsonError("ID pengeluaran wajib dikirim.");
