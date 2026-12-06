@@ -148,6 +148,9 @@ export async function POST(request: Request) {
   const role = String(body.role || "Staff").trim() || "Staff";
   const status = normalizeStatus(body.status);
 
+  if (!["Owner", "Admin", "Staff"].includes(role)) return jsonError("Role user tidak valid.");
+  if (requester.app_metadata?.created_by && role === "Owner") return jsonError("Hanya Owner yang bisa memberikan akses Owner.", 403);
+
   if (!name || password.length < 6) {
     return jsonError("Nama dan password minimal 6 karakter wajib diisi.");
   }
@@ -210,6 +213,10 @@ export async function PATCH(request: Request) {
   if (requester.app_metadata?.created_by && requester.app_metadata?.role !== "Admin") {
     return jsonError("Hanya Owner atau Admin yang bisa edit user.", 403);
   }
+  if (!["Owner", "Admin", "Staff"].includes(role)) return jsonError("Role user tidak valid.");
+  if (requester.app_metadata?.created_by && (isOwner || current.data.user.app_metadata?.role === "Owner" || role === "Owner")) {
+    return jsonError("Admin tidak boleh mengubah akun Owner atau memberikan akses Owner.", 403);
+  }
 
   // Cek username unik (selain milik user yang sedang diedit)
   if (username) {
@@ -257,6 +264,7 @@ export async function DELETE(request: Request) {
   if (current.error || !current.data.user) return jsonError(current.error?.message || "User tidak ditemukan.");
   const workspaceOwnerId = String(requester.app_metadata?.created_by || requester.id);
   if (current.data.user.app_metadata?.created_by !== workspaceOwnerId) return jsonError("User ini bukan milik workspace kamu.", 403);
+  if (requester.app_metadata?.created_by && current.data.user.app_metadata?.role === "Owner") return jsonError("Admin tidak boleh menghapus akun Owner.", 403);
 
   const { error } = await adminClient.auth.admin.deleteUser(id);
   if (error) return jsonError(error.message);

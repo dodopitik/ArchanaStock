@@ -16,9 +16,11 @@ export function summarizeFinancialData(hats: FinancialHat[], expenses: Financial
   let revenue = 0, costSold = 0, soldCount = 0, stockValue = 0, stockUnits = 0;
   for (const hat of hats) {
     const cost = amount(hat.cost_price, `modal ${hat.id}`);
+    if (cost === 0) throw new Error(`Modal ${hat.id} harus lebih dari 0.`);
     if (hat.status === "SOLD") {
       const price = amount(hat.sold_price, `harga jual ${hat.id}`);
       if (price <= 0) throw new Error(`Harga jual ${hat.id} harus lebih dari 0.`);
+      if (hat.stock_quantity !== 0) throw new Error(`Stok penjualan ${hat.id} harus 0. Jalankan audit data.`);
       revenue += price;
       costSold += cost;
       soldCount++;
@@ -35,14 +37,18 @@ export function summarizeFinancialData(hats: FinancialHat[], expenses: Financial
   };
   for (const expense of expenses) {
     if (!Object.hasOwn(expenseTotals, expense.type)) throw new Error("Jenis pengeluaran tidak valid.");
-    expenseTotals[expense.type] += amount(expense.amount, `pengeluaran ${expense.id}`);
+    const value = amount(expense.amount, `pengeluaran ${expense.id}`);
+    if (value === 0) throw new Error(`Pengeluaran ${expense.id} harus lebih dari 0.`);
+    expenseTotals[expense.type] += value;
   }
   for (const value of [revenue, costSold, soldCount, stockValue, stockUnits, ...Object.values(expenseTotals)]) {
     amount(value, "total keuangan");
   }
   const grossProfit = revenue - costSold;
+  const netProfit = grossProfit - expenseTotals.operational;
+  if (!Number.isSafeInteger(netProfit)) throw new Error("Total laba melebihi batas perhitungan rupiah yang aman.");
   return {
     soldCount, revenue, costSold, grossProfit, stockValue, stockUnits,
-    expenseTotals, netProfit: grossProfit - expenseTotals.operational,
+    expenseTotals, netProfit,
   };
 }

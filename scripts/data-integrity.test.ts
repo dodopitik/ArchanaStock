@@ -72,6 +72,7 @@ test("real Supabase query builder reads all pages and keeps workspace and snapsh
       requests++;
       const request = new Request(input, init);
       const url = new URL(request.url);
+      if (url.pathname === "/rest/v1/rpc/archana_workspace_revision") return Response.json("1");
       assert.equal(url.searchParams.get("user_id"), `eq.${owner}`);
       assert.equal(url.searchParams.get("created_at"), `lte.${snapshotAt}`);
       if (request.method === "HEAD") return new Response(null, { headers: { "Content-Range": `*/${rows.length}` } });

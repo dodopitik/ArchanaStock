@@ -30,6 +30,8 @@ test("API, Supabase SDK, and browser collector preserve complete scoped data and
       app_metadata: staff ? { created_by: owner, role: "Staff" } : { role: "Owner" },
     });
     assert.ok(url.pathname.startsWith("/rest/v1/"));
+    if (url.pathname === "/rest/v1/rpc/archana_workspace_revision") return Response.json("1");
+    if (url.pathname === "/rest/v1/rpc/archana_delete_hat") return Response.json({ code: "23514", message: "Gunakan retur." }, { status: 409 });
     if (request.method === "POST") {
       mutationCount++;
       return Response.json(await request.json());

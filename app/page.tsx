@@ -49,6 +49,8 @@ import { createStockReport } from "@/lib/stock-report";
 import { fetchCompleteData } from "@/lib/complete-data";
 import { summarizeFinancialData } from "@/lib/financial-summary";
 import { inventoryCode } from "@/lib/inventory-identity";
+import { summarizeBusinessFinance, getPurchasedQuantity } from "@/lib/business-finance";
+import { DEFAULT_FINANCE_CONFIG, getCurrentConfig, validFinanceConfig, type FinanceConfig, type FinanceConfigEntry } from "@/lib/finance-config";
 
 type HatStatus = "AVAILABLE" | "SOLD";
 type ViewKey = "dashboard" | "add" | "stock" | "users" | "reports" | "finance" | "config";
@@ -241,22 +243,6 @@ const emptyExpenseForm: ExpenseFormState = {
   type: "operational",
 };
 
-type FinanceConfig = {
-  persenPutarModal: number;
-  persenOwner: number;
-  persenTabungan: number;
-};
-
-type FinanceConfigEntry = FinanceConfig & {
-  berlakuMulai: string; // date string YYYY-MM-DD
-};
-
-const DEFAULT_FINANCE_CONFIG: FinanceConfig = {
-  persenPutarModal: 70,
-  persenOwner: 20,
-  persenTabungan: 10,
-};
-
 const FINANCE_CONFIG_KEY = "archana-caps-finance-config-history";
 
 function loadFinanceConfigHistory(): FinanceConfigEntry[] {
@@ -266,18 +252,7 @@ function loadFinanceConfigHistory(): FinanceConfigEntry[] {
     if (!stored) return [];
     const parsed = JSON.parse(stored);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is FinanceConfigEntry => (
-      Boolean(entry)
-      && typeof entry.berlakuMulai === "string"
-      && Number.isFinite(Number(entry.persenPutarModal))
-      && Number.isFinite(Number(entry.persenOwner))
-      && Number.isFinite(Number(entry.persenTabungan))
-    )).map((entry) => ({
-      berlakuMulai: entry.berlakuMulai,
-      persenPutarModal: Number(entry.persenPutarModal),
-      persenOwner: Number(entry.persenOwner),
-      persenTabungan: Number(entry.persenTabungan),
-    }));
+    return parsed.filter(validFinanceConfig);
   } catch {
     return [];
   }
@@ -285,31 +260,6 @@ function loadFinanceConfigHistory(): FinanceConfigEntry[] {
 
 function saveFinanceConfigHistory(history: FinanceConfigEntry[]) {
   window.localStorage.setItem(FINANCE_CONFIG_KEY, JSON.stringify(history));
-}
-
-/** Get the config that was active on a given date */
-function getConfigForDate(date: string | null, history: FinanceConfigEntry[]): FinanceConfig {
-  if (!date || !history.length) return DEFAULT_FINANCE_CONFIG;
-  // History sorted newest first — find the first entry where berlakuMulai <= date
-  const sorted = [...history].sort((a, b) => b.berlakuMulai.localeCompare(a.berlakuMulai));
-  const match = sorted.find((entry) => entry.berlakuMulai <= date);
-  return match || DEFAULT_FINANCE_CONFIG;
-}
-
-/** Get the currently active config (latest entry or default) */
-function getCurrentConfig(history: FinanceConfigEntry[]): FinanceConfig {
-  if (!history.length) return DEFAULT_FINANCE_CONFIG;
-  const sorted = [...history].sort((a, b) => b.berlakuMulai.localeCompare(a.berlakuMulai));
-  return sorted[0];
-}
-
-/**
- * Setiap row SOLD adalah satu unit penjualan dan stockQuantity-nya memang 0.
- * Untuk merekonstruksi uang pembelian, unit SOLD tetap harus dihitung satu kali,
- * sedangkan row AVAILABLE memakai jumlah stok yang masih tersisa.
- */
-function getPurchasedQuantity(hat: Hat) {
-  return hat.status === "SOLD" ? 1 : hat.stockQuantity;
 }
 
 function subscribeToClientReady(onStoreChange: () => void) {
@@ -375,7 +325,7 @@ async function getAccessToken(supabase: ReturnType<typeof getSupabaseClient>) {
 function canManageUsers(user: AuthLikeUser | null | undefined) {
   if (!user) return false;
   const createdBy = user.app_metadata?.created_by;
-  const role = String(user.app_metadata?.role || user.user_metadata?.role || "");
+  const role = String(user.app_metadata?.role || "");
   // User tanpa created_by = owner workspace utama → selalu bisa manage users
   if (typeof createdBy !== "string") return true;
   // Sub-user: cek role
@@ -385,7 +335,7 @@ function canManageUsers(user: AuthLikeUser | null | undefined) {
 function canManageReports(user: AuthLikeUser | null | undefined) {
   if (!user) return false;
   const createdBy = user.app_metadata?.created_by;
-  const role = String(user.app_metadata?.role || user.user_metadata?.role || "");
+  const role = String(user.app_metadata?.role || "");
   if (typeof createdBy !== "string") return true;
   return role === "Owner";
 }
@@ -543,11 +493,6 @@ function escapeHtml(value: string) {
 
 /** Konversi input login: kalau tidak ada @ → anggap username */
 const USERNAME_EMAIL_SUFFIX = "@archanacaps.internal";
-
-function resolveLoginEmail(input: string): { isUsername: boolean } {
-  const trimmed = input.trim();
-  return { isUsername: !trimmed.includes("@") && trimmed.length > 0 };
-}
 
 function getAuthErrorMessage(message: string) {
   const normalized = message.toLowerCase();
@@ -1112,6 +1057,12 @@ export default function ThriftHatInventoryApp() {
   const [dataError, setDataError] = useState("");
   const [dataCheckedAt, setDataCheckedAt] = useState<string | null>(null);
   const dataRequestRef = useRef({ id: 0, controller: null as AbortController | null });
+  const saleAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
+  const returnAttemptsRef = useRef(new Map<string, string>());
+  const transactionBusyRef = useRef(false);
+  const expenseBusyRef = useRef(false);
+  const expenseAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
+  const stockBusyRef = useRef(false);
   const [message, setMessage] = useState("");
   const [dbMessage, setDbMessage] = useState(isSupabaseConfigured ? "Menunggu login Supabase." : "Mode demo lokal.");
   const [savingAction, setSavingAction] = useState<"single" | "bulk" | "sold" | "sold-print" | "edit" | "user" | "report-edit" | "report-cancel" | null>(null);
@@ -1162,155 +1113,7 @@ export default function ThriftHatInventoryApp() {
     });
   }, []);
 
-  const stats = useMemo(() => {
-    const available = hats.filter((hat) => hat.status === "AVAILABLE");
-    const sold = hats.filter((hat) => hat.status === "SOLD");
-    const revenue = sold.reduce((sum, hat) => sum + (hat.soldPrice || 0), 0);
-    const costSold = sold.reduce((sum, hat) => sum + hat.costPrice, 0);
-    const profit = revenue - costSold;
-    const availableCount = available.reduce((sum, hat) => sum + hat.stockQuantity, 0);
-    const stockValue = available.reduce((sum, hat) => sum + hat.costPrice * hat.stockQuantity, 0);
-
-    // Finance allocation: profit penuh tiap transaksi memakai persentase yang aktif saat terjual.
-    // Profit maupun rugi dialokasikan proporsional. Sisa pembulatan masuk Putar Modal.
-    let alokasiBeliBaru = 0;
-    let alokasiOwner = 0;
-    let alokasiTabungan = 0;
-    sold.forEach((hat) => {
-      const cfg = getConfigForDate(hat.soldAt, configHistory);
-      const itemCost = hat.costPrice;
-      const itemRevenue = hat.soldPrice || 0;
-      const itemProfit = itemRevenue - itemCost;
-      const ownerItem = Math.round(itemProfit * (cfg.persenOwner / 100));
-      const tabunganItem = Math.round(itemProfit * (cfg.persenTabungan / 100));
-      const putarItem = itemProfit - ownerItem - tabunganItem;
-      alokasiBeliBaru += putarItem;
-      alokasiOwner += ownerItem;
-      alokasiTabungan += tabunganItem;
-    });
-
-    // Expenses manual
-    const totalOwnerDraw = expenses.filter((e) => e.type === "owner_draw").reduce((sum, e) => sum + e.amount, 0);
-    const totalOperational = expenses.filter((e) => e.type === "operational").reduce((sum, e) => sum + e.amount, 0);
-    const totalCapitalInjection = expenses.filter((e) => e.type === "owner_capital").reduce((sum, e) => sum + e.amount, 0);
-    const totalSavingsDeposit = expenses.filter((e) => e.type === "savings_deposit").reduce((sum, e) => sum + e.amount, 0);
-    const totalSavingsWithdraw = expenses.filter((e) => e.type === "savings_withdraw").reduce((sum, e) => sum + e.amount, 0);
-    const profitBersih = profit - totalOperational;
-
-    // Restock budget: modal barang terjual + 70% profit bersih
-    const soldWithDates = sold.filter((hat) => hat.soldAt);
-    const firstSoldDate = soldWithDates.length
-      ? soldWithDates.reduce((earliest, hat) => (hat.soldAt! < earliest ? hat.soldAt! : earliest), soldWithDates[0].soldAt!)
-      : null;
-
-    // sudahDiRestock = seluruh unit yang dibeli setelah jualan pertama.
-    // Row SOLD memiliki stockQuantity 0, tetapi tetap mewakili satu unit yang pernah dibeli.
-    const sudahDiRestock = firstSoldDate
-      ? hats.filter((hat) => hat.boughtAt > firstSoldDate).reduce((sum, hat) => sum + hat.costPrice * getPurchasedQuantity(hat), 0)
-      : 0;
-
-    // Modal awal = total modal seluruh unit yang dibeli SEBELUM/PADA penjualan pertama.
-    const modalAwal = firstSoldDate
-      ? hats.filter((hat) => hat.boughtAt <= firstSoldDate).reduce((sum, hat) => sum + hat.costPrice * getPurchasedQuantity(hat), 0)
-      : hats.reduce((sum, hat) => sum + hat.costPrice * getPurchasedQuantity(hat), 0);
-
-    const summarizePurchaseGroup = (items: Hat[]) => ({
-      purchased: items.reduce((sum, hat) => sum + getPurchasedQuantity(hat), 0),
-      sold: items.filter((hat) => hat.status === "SOLD").length,
-      available: items
-        .filter((hat) => hat.status === "AVAILABLE")
-        .reduce((sum, hat) => sum + hat.stockQuantity, 0),
-      value: items.reduce((sum, hat) => sum + hat.costPrice * getPurchasedQuantity(hat), 0),
-    });
-    const modalAwalSummary = summarizePurchaseGroup(
-      firstSoldDate ? hats.filter((hat) => hat.boughtAt <= firstSoldDate) : hats,
-    );
-    const restockSummary = summarizePurchaseGroup(
-      firstSoldDate ? hats.filter((hat) => hat.boughtAt > firstSoldDate) : [],
-    );
-    const totalPurchaseSummary = {
-      purchased: modalAwalSummary.purchased + restockSummary.purchased,
-      sold: modalAwalSummary.sold + restockSummary.sold,
-      available: modalAwalSummary.available + restockSummary.available,
-      value: modalAwalSummary.value + restockSummary.value,
-    };
-
-    const budgetRestock = costSold + alokasiBeliBaru;
-
-    // ===== Model dompet bersaldo nyata =====
-    // Tiga dompet: Putar Modal (operasional/restock), Owner (jatah profit), Tabungan.
-    // Plus dua posisi owner: Kasbon (owner utang ke bisnis) & Talangan (bisnis utang ke owner).
-    let putarModal = costSold + alokasiBeliBaru; // modal terjual balik + jatah putar modal
-    let ownerBal = alokasiOwner;
-    let tabunganBal = alokasiTabungan;
-    let ownerDebt = 0; // Kasbon: owner pinjam dari bisnis
-    let ownerCapital = 0; // Talangan: bisnis pinjam dari owner
-
-    // 1) Talangan owner (suntik modal pribadi): uang masuk ke Putar Modal, bisnis berutang ke owner.
-    putarModal += totalCapitalInjection;
-    ownerCapital += totalCapitalInjection;
-
-    // 2) Setor/tarik tabungan: transfer internal Putar Modal <-> Tabungan.
-    putarModal -= totalSavingsDeposit;
-    tabunganBal += totalSavingsDeposit;
-    tabunganBal -= totalSavingsWithdraw;
-    putarModal += totalSavingsWithdraw;
-
-    // 3) Owner draw: lunasi talangan dulu, lalu ambil jatah owner, sisanya jadi kasbon.
-    let drawLeft = totalOwnerDraw;
-    const repayTalangan = Math.min(drawLeft, ownerCapital);
-    ownerCapital -= repayTalangan;
-    putarModal -= repayTalangan; // bisnis bayar balik uang yang ditalangi owner
-    drawLeft -= repayTalangan;
-
-    const fromOwnerShare = Math.min(drawLeft, Math.max(0, ownerBal));
-    ownerBal -= fromOwnerShare;
-    drawLeft -= fromOwnerShare;
-
-    let kasbonFromPutar = 0;
-    let kasbonFromTabungan = 0;
-    if (drawLeft > 0) {
-      // Kelebihan tarik = kasbon. Dipinjam dari Putar Modal dulu, lalu Tabungan.
-      ownerDebt += drawLeft;
-      kasbonFromPutar = Math.min(drawLeft, Math.max(0, putarModal));
-      putarModal -= kasbonFromPutar;
-      kasbonFromTabungan = drawLeft - kasbonFromPutar;
-      tabunganBal -= kasbonFromTabungan;
-    }
-
-    // Total owner draw yang membebani dompet Putar Modal (untuk breakdown).
-    const ownerDrawDariPutar = repayTalangan + kasbonFromPutar;
-
-    // 4) Pengeluaran operasional manual: keluar dari Putar Modal.
-    putarModal -= totalOperational;
-
-    // 5) Restock barang baru (setelah jualan pertama): keluar dari Putar Modal.
-    putarModal -= sudahDiRestock;
-
-    // Kalau Putar Modal jebol (minus), tutup dari Tabungan — tapi Tabungan cuma sampai 0,
-    // tidak boleh minus. Sisa kekurangan dibiarkan di Putar Modal (minus).
-    const ditutupDariTabungan = putarModal < 0 ? Math.min(-putarModal, Math.max(0, tabunganBal)) : 0;
-    putarModal += ditutupDariTabungan;
-    tabunganBal -= ditutupDariTabungan;
-
-    const cashBisnis = putarModal + ownerBal + tabunganBal;
-    const totalAsetBisnis = cashBisnis + stockValue;
-    const totalUangKeluar = sudahDiRestock + totalOwnerDraw + totalOperational;
-    const nilaiBersihDariModal = modalAwal + profitBersih - totalOwnerDraw;
-    const sisaBudgetRestock = putarModal; // sisa dana yang benar-benar ada untuk restock
-    const kelebihanTarik = ownerDebt; // kompat lama: kasbon owner
-
-    return {
-      available: availableCount, sold: sold.length, revenue, profit, profitBersih,
-      stockValue, costSold, alokasiBeliBaru, alokasiOwner, alokasiTabungan,
-      budgetRestock, sudahDiRestock, sisaBudgetRestock, kelebihanTarik, modalAwal,
-      totalOwnerDraw, totalOperational, totalCapitalInjection, totalSavingsDeposit, totalSavingsWithdraw,
-      putarModal, ownerBal, tabunganBal, ownerDebt, ownerCapital, cashBisnis, totalAsetBisnis,
-      totalUangKeluar, nilaiBersihDariModal,
-      modalAwalSummary, restockSummary, totalPurchaseSummary,
-      ownerDrawDariPutar, ditutupDariTabungan,
-    };
-  }, [hats, expenses, configHistory]);
+  const stats = useMemo(() => summarizeBusinessFinance(hats, expenses, configHistory), [hats, expenses, configHistory]);
 
   const availableHats = hats
     .filter((hat) => hat.status === "AVAILABLE" && hat.stockQuantity > 0)
@@ -1447,8 +1250,6 @@ export default function ThriftHatInventoryApp() {
       salesByDate.set(hat.soldAt, { revenue: current.revenue + (hat.soldPrice || 0), count: current.count + 1 });
     });
 
-    const today = toDateInputValue(new Date());
-
     if (chartPeriod === "daily") {
       // Harian: setiap jam (0-23) untuk hari yang dipilih
       // Karena soldAt hanya simpan tanggal (tanpa jam), kita tampilkan per item dalam hari itu
@@ -1571,7 +1372,7 @@ export default function ThriftHatInventoryApp() {
       const token = await getAccessToken(supabase);
       if (!token) throw new Error("Sesi login berakhir. Silakan login kembali.");
       const loadedHats = await fetchCompleteData<DbHat>("/api/hats", "hats", token, controller.signal);
-      const loadedExpenses = await fetchCompleteData<DbExpense>("/api/expenses", "expenses", token, controller.signal, loadedHats.snapshotAt);
+      const loadedExpenses = await fetchCompleteData<DbExpense>("/api/expenses", "expenses", token, controller.signal, loadedHats.snapshotAt, loadedHats.revision);
       summarizeFinancialData(loadedHats.rows, loadedExpenses.rows);
       if (dataRequestRef.current.id !== id || controller.signal.aborted) return null;
       const snapshot = { hats: loadedHats.rows, expenses: loadedExpenses.rows, snapshotAt: loadedHats.snapshotAt };
@@ -1580,7 +1381,7 @@ export default function ThriftHatInventoryApp() {
       setExpenses(snapshot.expenses.map(mapDbExpense).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)));
       setDataCheckedAt(snapshot.snapshotAt);
       setDataReady(true);
-      setDbMessage(`${loadedHats.total} data barang dan ${loadedExpenses.total} pengeluaran dimuat lengkap.`);
+      setDbMessage(`${loadedHats.total} data barang dan ${loadedExpenses.total} pengeluaran dimuat lengkap.${loadedHats.revision === undefined ? " Pengaman transaksi database belum terpasang." : " Revisi database terverifikasi."}`);
       void loadUsers().catch(() => setDbMessage("Data keuangan lengkap. Daftar user gagal dimuat; coba Refresh."));
       return snapshot;
     } catch (error) {
@@ -1833,6 +1634,9 @@ export default function ThriftHatInventoryApp() {
   async function addExpense() {
     if (!canUseFinancialData) return;
     if (!expenseForm.label.trim() || !expenseForm.amount) return;
+    if (expenseBusyRef.current) return;
+    expenseBusyRef.current = true;
+    try {
 
     const payload = {
       label: expenseForm.label.trim(),
@@ -1840,6 +1644,12 @@ export default function ThriftHatInventoryApp() {
       type: expenseForm.type,
       expense_date: toDateInputValue(new Date()),
     };
+    const signature = JSON.stringify(payload);
+    if (expenseAttemptRef.current && expenseAttemptRef.current.signature !== signature) {
+      setDbMessage("Periksa transaksi sebelumnya lewat Refresh sebelum mengubah pengeluaran yang sedang diproses.");
+      return;
+    }
+    if (!expenseAttemptRef.current) expenseAttemptRef.current = { signature, requestId: crypto.randomUUID() };
 
     if (supabase) {
       const token = await getAccessToken(supabase);
@@ -1851,12 +1661,13 @@ export default function ThriftHatInventoryApp() {
       const response = await fetch("/api/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, request_id: expenseAttemptRef.current.requestId }),
       });
       const result = await response.json();
 
       if (!response.ok) {
         setDbMessage(`Gagal simpan pengeluaran: ${result.error || "Server error"}`);
+        if (response.status < 500) expenseAttemptRef.current = null;
         return;
       }
 
@@ -1873,8 +1684,14 @@ export default function ThriftHatInventoryApp() {
     }
 
     setExpenseForm(emptyExpenseForm);
+    expenseAttemptRef.current = null;
     setDbMessage(`Pengeluaran "${payload.label}" tercatat.`);
     if (supabase) await refreshData();
+    } catch {
+      setDbMessage("Hasil pengeluaran belum terkonfirmasi. Coba simpan data yang sama untuk memeriksa transaksi sebelumnya.");
+    } finally {
+      expenseBusyRef.current = false;
+    }
   }
 
   async function deleteExpense(id: string) {
@@ -1912,7 +1729,7 @@ export default function ThriftHatInventoryApp() {
     const tabungan = Number(configForm.tabungan) || 0;
     const total = putar + owner + tabungan;
 
-    if (total !== 100) {
+    if (total !== 100 || ![putar, owner, tabungan].every((value) => Number.isInteger(value) && value >= 0 && value <= 100)) {
       setDbMessage(`Total persentase alokasi harus 100%. Sekarang: ${total}%`);
       return;
     }
@@ -1928,11 +1745,11 @@ export default function ThriftHatInventoryApp() {
       berlakuMulai: toDateInputValue(new Date()),
     };
 
-    const updatedHistory = [...configHistory, newEntry];
+    const updatedHistory = [...configHistory.filter((entry) => entry.berlakuMulai !== newEntry.berlakuMulai), newEntry];
     setConfigHistory(updatedHistory);
     saveFinanceConfigHistory(updatedHistory);
     setFinanceConfig(newConfig);
-    setDbMessage(`Pengaturan keuangan disimpan. Berlaku mulai hari ini (${formatDisplayDate(newEntry.berlakuMulai)}). Transaksi sebelumnya tidak terpengaruh.`);
+    setDbMessage(`Pengaturan perangkat ini disimpan. Berlaku untuk semua penjualan bertanggal ${formatDisplayDate(newEntry.berlakuMulai)} dan setelahnya.`);
   }
 
   function resetConfig() {
@@ -1947,7 +1764,7 @@ export default function ThriftHatInventoryApp() {
       ...DEFAULT_FINANCE_CONFIG,
       berlakuMulai: toDateInputValue(new Date()),
     };
-    const updatedHistory = [...configHistory, newEntry];
+    const updatedHistory = [...configHistory.filter((entry) => entry.berlakuMulai !== newEntry.berlakuMulai), newEntry];
     setConfigHistory(updatedHistory);
     saveFinanceConfigHistory(updatedHistory);
     setDbMessage("Pengaturan keuangan direset ke default. Berlaku mulai hari ini.");
@@ -2136,6 +1953,9 @@ export default function ThriftHatInventoryApp() {
   async function addHats(items: BulkItem[], image: string | null = null, images: string[] = []) {
     if (!canUseFinancialData) return false;
     if (!items.length) return false;
+    if (stockBusyRef.current) return false;
+    stockBusyRef.current = true;
+    try {
     // If images array is provided, map each item to corresponding image
     const newHats = items.map((item, index) => {
       const itemImage = images.length > 0 ? (images[index] || null) : image;
@@ -2185,6 +2005,12 @@ export default function ThriftHatInventoryApp() {
 
     if (supabase) await refreshData();
     return true;
+    } catch {
+      setDbMessage("Hasil penyimpanan belum dapat dikonfirmasi. Refresh dan periksa stok sebelum menambah kembali.");
+      return false;
+    } finally {
+      stockBusyRef.current = false;
+    }
   }
 
   async function addHat() {
@@ -2419,6 +2245,9 @@ export default function ThriftHatInventoryApp() {
   async function markAsSold(shouldPrintReceipt = false) {
     if (!canUseFinancialData) return;
     if (!soldModal || !soldPrice || soldModal.stockQuantity < 1) return;
+    if (transactionBusyRef.current) return;
+    transactionBusyRef.current = true;
+    try {
     setSavingAction(shouldPrintReceipt ? "sold-print" : "sold");
 
     const saleDetails = {
@@ -2426,11 +2255,19 @@ export default function ThriftHatInventoryApp() {
       platform,
       sold_at: toDateInputValue(new Date()),
     };
+    const signature = JSON.stringify({ id: soldModal.id, ...saleDetails });
+    if (saleAttemptRef.current && saleAttemptRef.current.signature !== signature) {
+      setDbMessage("Periksa hasil transaksi sebelumnya lewat Refresh sebelum mengubah data penjualan yang sedang diproses.");
+      return;
+    }
+    if (!saleAttemptRef.current) saleAttemptRef.current = { signature, requestId: crypto.randomUUID() };
+    const requestId = saleAttemptRef.current.requestId;
 
     let inventoryHat: Hat = { ...soldModal, stockQuantity: soldModal.stockQuantity - 1 };
     let soldHat: Hat = {
       ...soldModal,
-      id: makeLocalId(),
+      id: requestId,
+      code: inventoryCode(requestId),
       stockQuantity: 0,
       status: "SOLD",
       soldPrice: saleDetails.sold_price,
@@ -2454,12 +2291,13 @@ export default function ThriftHatInventoryApp() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ id: soldModal.id, action: "SELL", sale: saleDetails }),
+        body: JSON.stringify({ id: soldModal.id, action: "SELL", sale: saleDetails, request_id: requestId }),
       });
       const result = await response.json();
 
       if (!response.ok) {
         setDbMessage(`Gagal update sold: ${result.error || "Server error"}`);
+        if (response.status < 500) saleAttemptRef.current = null;
         setSavingAction(null);
         return;
       }
@@ -2473,6 +2311,7 @@ export default function ThriftHatInventoryApp() {
 
     setHats((current) => [soldHat, ...current.map((hat) => (hat.id === soldModal.id ? inventoryHat : hat))]);
     setSoldModal(null);
+    saleAttemptRef.current = null;
     setSoldPrice("");
     setPlatform("Shopee");
     setSavingAction(null);
@@ -2481,6 +2320,12 @@ export default function ThriftHatInventoryApp() {
       printReceipt(soldHat);
     }
     if (supabase) await refreshData();
+    } catch {
+      setDbMessage("Hasil transaksi belum dapat dikonfirmasi. Coba simpan lagi dengan data yang sama untuk memeriksa transaksi sebelumnya.");
+    } finally {
+      transactionBusyRef.current = false;
+      setSavingAction(null);
+    }
   }
 
   async function deleteHat(hat: Hat) {
@@ -2558,7 +2403,7 @@ export default function ThriftHatInventoryApp() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ id: editModal.id, updates }),
+        body: JSON.stringify({ id: editModal.id, updates, expected_stock_quantity: editModal.stockQuantity }),
       });
       const result = await response.json();
 
@@ -2668,6 +2513,10 @@ export default function ThriftHatInventoryApp() {
 
     const confirmed = window.confirm(`Retur ${hat.code} - ${hat.name}? Stok barang akan bertambah 1 dan transaksi ini dihapus dari laporan.`);
     if (!confirmed) return;
+    if (transactionBusyRef.current) return;
+    transactionBusyRef.current = true;
+    try {
+    if (!returnAttemptsRef.current.has(hat.id)) returnAttemptsRef.current.set(hat.id, crypto.randomUUID());
 
     setSavingAction("report-cancel");
 
@@ -2688,7 +2537,7 @@ export default function ThriftHatInventoryApp() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ id: hat.id, action: "RETURN" }),
+        body: JSON.stringify({ id: hat.id, action: "RETURN", request_id: returnAttemptsRef.current.get(hat.id) }),
       });
       const result = await response.json();
 
@@ -2712,7 +2561,7 @@ export default function ThriftHatInventoryApp() {
       restoredInventory = {
         ...hat,
         status: "AVAILABLE",
-        stockQuantity: Math.max(0, hat.stockQuantity) + 1,
+        stockQuantity: 1,
         soldPrice: null,
         platform: "",
         soldAt: null,
@@ -2731,6 +2580,12 @@ export default function ThriftHatInventoryApp() {
     setDbMessage(`Retur ${hat.code} berhasil. Stok bertambah 1 dan transaksi dihapus dari laporan.`);
     setSavingAction(null);
     if (supabase) await refreshData();
+    } catch {
+      setDbMessage("Hasil retur belum dapat dikonfirmasi. Refresh atau coba retur yang sama; stok tidak akan ditambah dua kali.");
+    } finally {
+      transactionBusyRef.current = false;
+      setSavingAction(null);
+    }
   }
 
   function startEditUser(user: ManagedUser) {
@@ -3179,7 +3034,7 @@ export default function ThriftHatInventoryApp() {
       <section class="summary">
         <div class="card"><span>Operasional Manual</span><strong>${formatRupiah(operationalExpense)}</strong></div>
         <div class="card"><span>Owner Draw</span><strong>${formatRupiah(ownerDraw)}</strong></div>
-        <div class="card result"><span>Sisa Kas Setelah Owner Draw</span><strong class="${remaining < 0 ? "negative" : "strong"}">${remaining < 0 ? "-" : ""}${formatRupiah(Math.abs(remaining))}</strong></div>
+        <div class="card result"><span>Laba Setelah Owner Draw</span><strong class="${remaining < 0 ? "negative" : "strong"}">${remaining < 0 ? "-" : ""}${formatRupiah(Math.abs(remaining))}</strong></div>
         <div class="card"><span>Margin Bersih</span><strong>${revenue ? ((netProfit / revenue) * 100).toFixed(1) : "0.0"}%</strong></div>
       </section>
 
@@ -3896,6 +3751,9 @@ export default function ThriftHatInventoryApp() {
                 title="Keuangan"
                 description="Ringkasan arus uang bisnis — penjualan, modal, profit, dan status bisnis."
               />
+              <p className="mb-4 text-xs leading-5 text-slate-500">
+                Kas dihitung dari transaksi tercatat dengan asumsi modal awal membiayai stok awal dan saldo kas awal 0. Cocokkan dengan kas, bank, dan pencairan marketplace. Alokasi dompet memakai pengaturan di browser ini dan dapat berbeda antarperangkat.
+              </p>
 
               {/* Finance Cards */}
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -3994,7 +3852,7 @@ export default function ThriftHatInventoryApp() {
                   {/* Saldo utama */}
                   <div className="flex items-center justify-between gap-4">
                     <div>
-                      <p className={`text-xs font-black uppercase ${stats.cashBisnis >= 0 ? "text-emerald-900" : "text-red-900"}`}>Kas Likuid Bisnis Saat Ini</p>
+                      <p className={`text-xs font-black uppercase ${stats.cashBisnis >= 0 ? "text-emerald-900" : "text-red-900"}`}>Estimasi Kas Likuid Bisnis</p>
                       <p className={`text-3xl font-black ${stats.cashBisnis >= 0 ? "text-emerald-700" : "text-red-700"}`}>
                         {formatRupiah(stats.cashBisnis)}
                       </p>
@@ -4050,7 +3908,7 @@ export default function ThriftHatInventoryApp() {
                     <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
                       <div className="flex items-center gap-1.5">
                         <p className="text-xs font-bold text-violet-700">Nilai Bersih dari Modal</p>
-                        <FormulaTooltip formula="Modal awal + profit bersih − owner draw. Pengeluaran operasional sudah termasuk di profit bersih." />
+                        <FormulaTooltip formula="Total aset dikurangi sisa talangan owner. Pengembalian talangan mengurangi utang, bukan laba atau ekuitas." />
                       </div>
                       <p className="mt-1 text-lg font-black text-violet-800">{formatRupiah(stats.nilaiBersihDariModal)}</p>
                       <p className="mt-1 text-[11px] font-medium text-violet-600">Rekonsiliasi terhadap modal awal</p>
@@ -4113,7 +3971,7 @@ export default function ThriftHatInventoryApp() {
                   <div className="mt-3 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2.5 text-xs leading-5 text-violet-800">
                     <p className="font-black uppercase">Persamaan Nilai Bersih</p>
                     <p className="mt-1 font-medium">
-                      {formatRupiah(stats.modalAwal)} modal awal + {formatRupiah(stats.profitBersih)} profit bersih − {formatRupiah(stats.totalOwnerDraw)} owner draw = <strong>{formatRupiah(stats.nilaiBersihDariModal)}</strong>
+                      {formatRupiah(stats.totalAsetBisnis)} total aset − {formatRupiah(stats.ownerCapital)} sisa talangan owner = <strong>{formatRupiah(stats.nilaiBersihDariModal)}</strong>
                     </p>
                   </div>
 
@@ -4661,7 +4519,7 @@ export default function ThriftHatInventoryApp() {
               <SectionHeader
                 icon={Settings}
                 title="Pengaturan Keuangan"
-                description="Konfigurasi persentase alokasi profit."
+                description="Konfigurasi persentase alokasi profit untuk browser ini. Simpan cadangan pengaturan sebelum berganti perangkat."
               />
 
               <div className="grid gap-6">
@@ -4910,7 +4768,7 @@ export default function ThriftHatInventoryApp() {
                     <p className="mt-1 text-xs font-medium text-red-700">Operasional {formatRupiah(reportFinanceSummary.operationalExpense)} · Owner {formatRupiah(reportFinanceSummary.ownerDraw)}</p>
                   </div>
                   <div className={`rounded-xl border p-4 ${reportFinanceSummary.remainingCash >= 0 ? "border-cyan-200 bg-cyan-50" : "border-red-300 bg-red-50"}`}>
-                    <p className={`text-xs font-bold uppercase ${reportFinanceSummary.remainingCash >= 0 ? "text-cyan-700" : "text-red-700"}`}>Sisa Kas Setelah Owner Draw</p>
+                    <p className={`text-xs font-bold uppercase ${reportFinanceSummary.remainingCash >= 0 ? "text-cyan-700" : "text-red-700"}`}>Laba Setelah Owner Draw</p>
                     <p className={`mt-2 text-xl font-black ${reportFinanceSummary.remainingCash >= 0 ? "text-cyan-900" : "text-red-900"}`}>
                       {reportFinanceSummary.remainingCash < 0 ? "-" : ""}{formatRupiah(Math.abs(reportFinanceSummary.remainingCash))}
                     </p>

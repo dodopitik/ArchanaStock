@@ -22,7 +22,7 @@ async function main() {
   if (!url || !key) throw new Error("Konfigurasi Supabase server belum tersedia.");
   const client = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
   const hats = await readCompleteWorkspace<Hat>(client, "hats", workspaceId);
-  const expenses = await readCompleteWorkspace<Expense>(client, "expenses", workspaceId, hats.snapshotAt);
+  const expenses = await readCompleteWorkspace<Expense>(client, "expenses", workspaceId, hats.snapshotAt, hats.revision);
   const summary = summarizeFinancialData(hats.rows, expenses.rows);
   // Independent status counts detect accidentally missing SOLD or AVAILABLE records.
   const counts = await Promise.all(["SOLD", "AVAILABLE"].map((status) => client.from("hats")
@@ -32,7 +32,7 @@ async function main() {
       counts[0].count! + counts[1].count! !== hats.total) throw new Error("Jumlah database berubah saat diperiksa. Jalankan ulang.");
   const backup = {
     format: "archana-stock-backup", version: 1, exportedAt: new Date().toISOString(),
-    snapshotAt: hats.snapshotAt, workspaceId, complete: true,
+    snapshotAt: hats.snapshotAt, revision: hats.revision, workspaceId, complete: true,
     counts: { hats: hats.total, expenses: expenses.total }, summary,
     hats: hats.rows, expenses: expenses.rows,
   };

@@ -17,9 +17,6 @@ create table if not exists public.hats (
   created_at timestamptz not null default now()
 );
 
-alter table public.hats drop column if exists brand;
-alter table public.hats drop column if exists condition;
-
 -- Migrasi: jumlah stok bersifat opsional di UI dan bernilai 1 jika tidak diisi.
 alter table public.hats add column if not exists stock_quantity integer not null default 1;
 alter table public.hats alter column stock_quantity set default 1;

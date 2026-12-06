@@ -28,6 +28,7 @@ Jalankan SQL migration di Supabase SQL Editor:
 
 ```text
 supabase/schema.sql
+supabase/migrations/20261206_inventory_integrity.sql
 ```
 
 ## Development
@@ -61,14 +62,21 @@ Setelah transaksi tersimpan, data dimuat ulang. Perubahan dari perangkat lain
 terlihat setelah Refresh. Waktu pemeriksaan tampil di halaman. Batas waktu
 pemuatan mengecualikan baris baru yang dibuat setelah pemuatan dimulai; ini bukan
 snapshot transaksi PostgreSQL untuk perubahan pada baris lama. Untuk pelaporan
-yang harus konsisten pada tingkat transaksi saat banyak kasir menulis bersamaan,
-langkah berikutnya adalah agregat/snapshot dan penjualan/retur atomik di database.
+yang konsisten saat kasir menulis bersamaan, migrasi integritas menambahkan revisi
+workspace. Setiap perubahan stok/penjualan/pengeluaran menaikkan revisi dalam
+transaksi yang sama. Semua halaman dan kedua koleksi harus memiliki revisi yang
+sama. Perubahan nominal tanpa perubahan jumlah baris juga terdeteksi. Jika migrasi
+belum dipasang, pembacaan lama masih tersedia dengan pemeriksaan jumlah saja;
+penjualan, retur, dan penambahan pengeluaran melalui API baru ditolak dengan pesan
+migrasi, tanpa kembali ke alur transaksi terpisah.
 
 SKU baru dibuat oleh server dari UUID primary key, dengan format `HT-...`.
-SKU lama tidak diganti otomatis karena sebagian sudah dipakai dalam bukti
-transaksi. Baris SOLD memang berbagi SKU dengan stok asal: jangan memasang
-constraint unik SKU pada seluruh tabel hats atau menghapus transaksi berdasarkan
-SKU saja. Hapus stok ditolak jika barang SOLD atau memiliki riwayat penjualan.
+Kode yang duplikat telah dipetakan ulang ke UUID tanpa mengubah primary key atau
+hubungan `inventory_hat_id`. Setiap baris stok dan penjualan mempunyai kode sendiri;
+hubungan ke produk asal menggunakan ID, bukan kesamaan kode. Migrasi memasang
+indeks kode unik per workspace, mengisi kode INSERT di database, dan mengunci
+perubahan identitas. Kode lama ke kode baru tersimpan dalam cadangan audit lokal.
+Hapus stok ditolak jika barang SOLD atau memiliki riwayat penjualan.
 Koreksi SOLD dan penghapusan hanya dapat dilakukan Owner melalui API aplikasi.
 
 Owner dapat memilih **Unduh Cadangan Lengkap** untuk menyimpan seluruh data
@@ -81,8 +89,11 @@ Pemeriksaan dan cadangan data server juga tersedia melalui CLI:
 
 ```bash
 npm test
+npm run release:check
 npm run data:verify -- --owner-id UUID_PEMILIK_WORKSPACE
 npm run data:backup -- --owner-id UUID_PEMILIK_WORKSPACE
+npm run data:audit -- --owner-id UUID_PEMILIK_WORKSPACE
+npm run data:repair -- --owner-id UUID_PEMILIK_WORKSPACE
 ```
 
 Di Windows PowerShell gunakan `npm.cmd` jika `npm.ps1` tidak meneruskan argumen
@@ -91,7 +102,50 @@ ke folder `backups/` yang diabaikan Git. Opsi `--output PATH.json` memilih lokas
 lain dan file yang sudah ada tidak akan ditimpa. CLI tidak dapat membaca
 pengaturan pembagian profit yang disimpan di localStorage browser.
 
-Tidak ada migrasi skema yang diperlukan untuk perbaikan ini. Log audit permanen,
-retensi backup terjadwal, pembatasan perubahan langsung melalui RLS, dan transaksi
-database atomik tetap membutuhkan pengaturan/migrasi tersendiri; perlindungan API
-di atas tidak menggantikan audit database atau backup bawaan Supabase.
+`data:audit` membaca seluruh data dan menyimpan hasilnya di `backups/`. Exit code
+2 berarti ada masalah integritas. `data:repair` terlebih dahulu menulis cadangan
+dan rencana, lalu hanya memperbaiki kode duplikat/kosong dan stok 1 pada penjualan
+legacy menjadi 0. Tidak mengubah harga, tanggal, jumlah transaksi, stok AVAILABLE,
+atau primary key. Setiap update memeriksa nilai sebelumnya; konflik menghentikan
+proses. Jurnal menyimpan ID yang berhasil diperbaiki. Setelah constraint aktif,
+duplikat baru ditolak oleh database, bukan diperbaiki diam-diam oleh aplikasi.
+
+## Transaksi database dan audit
+
+Sebelum rilis, jalankan `npm run release:check` dengan konfigurasi server database
+tujuan. Pemeriksaan ini hanya membaca versi migrasi dan akses fungsi revisi.
+Jika gagal, tahan rilis agar penjualan dan pengeluaran tetap berjalan pada versi
+aplikasi yang sedang aktif. Build lokal tetap dapat dilakukan untuk meninjau kode.
+
+Pasang migrasi integritas sebelum memublikasikan kode server ini. Penjualan,
+retur, dan penambahan pengeluaran memakai RPC dengan `request_id` UUID. Kunci
+yang sama dengan payload sama mengembalikan hasil sebelumnya; payload berbeda
+ditolak. Stok dikunci dengan `FOR UPDATE`, sehingga gagal insert/delete tidak
+meninggalkan perubahan stok. Setiap penjualan mewakili satu unit; retur legacy
+juga mengembalikan tepat satu unit. Koreksi jumlah stok harus menyertakan
+`expected_stock_quantity` dari saat form dibuka agar tidak menimpa penjualan baru.
+
+RPC hanya boleh dieksekusi service role dan memeriksa workspace, status akun,
+serta hak Owner dari Auth. Browser tidak boleh INSERT/UPDATE/DELETE langsung ke
+`hats` atau `expenses`. API memvalidasi harga/tanggal, jenis transaksi, dan hak
+akses. Admin tidak boleh mengubah akun Owner atau menaikkan dirinya menjadi Owner.
+
+`inventory_audit_log` mencatat nilai sebelum/sesudah setiap perubahan hats dan
+expenses. RPC transaksi mencatat actor; perubahan lewat query service role biasa
+dapat memiliki actor kosong. Log ini bukan arsip yang kebal terhadap administrator
+database. `inventory_operations` menyimpan hasil transaksi untuk idempotensi;
+jangan menghapusnya selama request lama masih dapat dikirim ulang.
+
+Laba bersih = omzet − modal barang terjual − biaya operasional. Owner draw bukan
+biaya operasional; talangan bukan omzet; transfer tabungan bukan laba. Angka
+"Laba Setelah Owner Draw" adalah laba tersisa, bukan saldo bank. Estimasi kas
+mengasumsikan kas awal 0 dan stok awal dibiayai modal awal. Pengembalian talangan
+mengurangi utang, sehingga nilai bersih = total aset − sisa talangan.
+
+Riwayat persentase alokasi masih tersimpan di browser dan belum disinkronkan
+antarperangkat/workspace. Penyimpanan terakhir pada tanggal sama berlaku untuk
+seluruh penjualan bertanggal itu. Nominal laba total tidak bergantung pengaturan
+ini, tetapi alokasi dompet dapat berbeda. Persediaan fisik, saldo bank, ongkos/
+potongan marketplace, piutang pencairan, kehilangan stok, dan riwayat restock yang
+diubah lewat koreksi perlu dicocokkan dengan bukti sumber. Backup terjadwal dan
+pemulihan penuh tetap harus disiapkan terpisah.

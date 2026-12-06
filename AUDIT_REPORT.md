@@ -1,187 +1,72 @@
-# 🔍 AUDIT REPORT - Archana Caps Inventory App
+# Audit integritas stok penjualan dan keuangan
 
-## Tanggal Audit: 21 Agustus 2026
+Audit 6 Desember 2026 mencakup kode aplikasi dan validasi data Supabase. Kode
+berulang serta stok pada penjualan legacy sudah dinormalkan tanpa mengubah primary
+key, hubungan produk, atau nominal keuangan. Rincian transaksi, total keuangan,
+dan pemetaan kode lama/baru tersimpan lokal di `backups/`, yang diabaikan Git.
 
----
+## Status rilis
 
-## ✅ YANG SUDAH BENAR
+Server ini memerlukan `supabase/migrations/20261206_inventory_integrity.sql`.
+Migrasi harus berhasil dipasang sebelum rilis. Tanpanya, API transaksi baru
+mengembalikan 503; tidak kembali ke alur perubahan stok dan penjualan terpisah.
 
-### 1. Arsitektur & State Management
-- ✅ Proper use of React hooks (useState, useMemo, useCallback, useEffect)
-- ✅ Good separation of concerns
-- ✅ Efficient re-render prevention with useMemo
+`npm run release:check` hanya membaca database dan menolak rilis apabila migrasi
+hilang, versi berbeda, atau fungsi revisi tidak dapat diakses. Build lokal yang
+lulus tidak membuktikan kesiapan database produksi.
 
-### 2. Keuangan Model
-- ✅ Date-aware config system (setiap penjualan pakai config yang berlaku saat itu)
-- ✅ Three-wallet system (Putar Modal, Owner, Tabungan)
-- ✅ Kasbon & Talangan tracking
-- ✅ Profit calculation considers operational costs
+## Temuan dan perbaikan
 
-### 3. UI/UX
-- ✅ Responsive design (mobile + desktop)
-- ✅ Interactive charts with tooltips
-- ✅ Multiple view modes (list, grid2, grid4)
-- ✅ Login with Enter key ✨ (baru ditambahkan)
+| Temuan | Perbaikan |
+| --- | --- |
+| Kode berulang dan kode SOLD menyalin stok | Kode setiap baris dari UUID, indeks unik per workspace, identitas tidak dapat diedit |
+| Penjualan dan pengurangan stok terpisah | RPC PostgreSQL dengan row lock dan rollback transaksi |
+| Retur menambah stok sebelum delete berhasil | Retur atomik, urutan kunci konsisten, pengembalian tepat satu unit |
+| Retry transaksi mencatat penjualan/pengeluaran lagi | Request UUID dan hasil tersimpan; kunci sama dengan payload berbeda ditolak |
+| Form stok lama menimpa penjualan baru | Nilai stok awal wajib cocok, UPDATE memakai compare-and-set |
+| Hapus stok dapat menghilangkan hubungan penjualan | Row lock, pemeriksaan riwayat, foreign key RESTRICT |
+| Input nominal, jumlah, tanggal, atau jenis tidak valid | Validasi JSON, rupiah bulat, nama, jenis, dan urutan tanggal |
+| Perubahan nominal dengan jumlah baris tetap | Revisi workspace diperiksa antar-halaman dan antar-koleksi |
+| Penulisan browser melewati aturan API | Migrasi membatasi penulisan langsung dan eksekusi RPC |
+| Admin dapat mengubah Owner atau menaikkan hak sendiri | Validasi role dan perlindungan akun Owner |
+| Role kosong menghasilkan SQL NULL | Pemeriksaan hak memakai boolean eksplisit dan menolak identitas kosong |
+| “Sisa Kas” sebenarnya laba setelah owner draw | Label layar dan cetakan menjadi “Laba Setelah Owner Draw” |
+| Pelunasan talangan salah mengurangi nilai bersih | Nilai bersih = total aset dikurangi sisa talangan |
+| Konfigurasi tanggal sama memilih simpanan pertama | Simpanan terakhir menang; persentase dan tanggal divalidasi |
+| Tanggal bergantung zona hosting | Tanggal default server memakai Asia/Jakarta |
+| Dependensi rentan | Pembaruan kompatibel diikuti pemeriksaan dependensi |
 
----
+## Validasi
 
-## 🐛 BUG YANG DITEMUKAN
+Test meliputi autentikasi/workspace, eskalasi Owner, input tidak valid, koreksi
+stok lama, pagination lebih dari 10.000 baris, CSV, dan perubahan revisi.
+Perhitungan keuangan diuji untuk laba/rugi, operasional, talangan/pelunasan,
+owner draw, transfer tabungan, rekonsiliasi unit/modal, dan pembulatan.
 
-### 🔴 CRITICAL BUGS
+PostgreSQL lokal melalui PGlite menguji migrasi dua kali, constraint, idempotensi,
+role kosong, retur legacy, audit, dan revisi. Kegagalan insert setelah pengurangan
+stok dan kegagalan delete setelah penambahan stok harus membatalkan perubahan.
+Pemeriksaan rilis diuji terhadap migrasi hilang/berbeda, izin gagal, serta database
+siap tanpa membuat transaksi bisnis percobaan. Migrasi juga telah diuji pada
+salinan lokal data; nominal dan jumlah unit/baris diperiksa sebelum/sesudah.
 
-#### 1. **Stock Quantity Bug pada Bulk Add**
-**Lokasi:** Function `addHats()` dan `addBulkHats()`
-**Masalah:** Saat bulk add dengan gambar, jika jumlah item > jumlah gambar, item tanpa gambar tetap menggunakan `stockQuantity: 1` padahal seharusnya bisa custom
+PGlite memakai satu koneksi. Permintaan bersaing melalui antreannya bukan uji
+beban PostgreSQL multi-koneksi. Build, lint, dan audit dependensi melengkapi test;
+hasilnya tidak menggantikan prasyarat migrasi produksi.
 
-**Impact:** Medium - User tidak bisa set stock quantity untuk bulk items
+## Batas pencocokan
 
----
+Laba setelah operasional dihitung dari omzet tercatat dikurangi modal barang
+terjual dan biaya operasional tercatat. Owner draw bukan biaya operasional,
+talangan bukan omzet, dan transfer tabungan bukan laba.
 
-#### 2. **Modal Calculation Inconsistency**
-**Lokasi:** Stats calculation - `stats.modalAwal`
-**Masalah:** Modal awal hanya menghitung barang yang dibeli SEBELUM/PADA penjualan pertama. Jika belum ada penjualan sama sekali, semua barang dihitung sebagai modal awal. Tapi setelah ada penjualan pertama, barang baru yang masuk TIDAK masuk modal awal.
+Kas merupakan estimasi dengan asumsi kas awal nol dan stok awal dibiayai modal
+awal. Stok fisik, bank, potongan/pencairan marketplace, piutang, serta transaksi
+yang belum diinput tetap memerlukan bukti sumber. Riwayat pembelian/penyesuaian
+sebelum log terpasang tidak dapat direkonstruksi secara pasti.
 
-**Contoh Kasus:**
-- Beli 10 topi @ 50k = Modal 500k
-- Belum ada penjualan → Modal Awal = 500k ✅
-- Jual 1 topi → Modal Awal = 500k ✅
-- Beli 5 topi lagi @ 50k → Modal Awal tetap 500k (padahal total modal 750k) ⚠️
-
-**Impact:** Medium - Angka modal awal tidak mencerminkan total investasi owner
-
----
-
-#### 3. **Expense Filter Bug - Week Calculation**
-**Lokasi:** Function `getReportRange()` dan expense filtering
-**Masalah:** Perhitungan minggu menggunakan `getDay()` yang return 0 (Sunday) - 6 (Saturday), tapi logic mengasumsikan Senin = hari pertama. Saat tanggal jatuh di Minggu, perhitungan jadi error.
-
-**Code:**
-```typescript
-const day = startDate.getDay() || 7; // Minggu jadi 7
-startDate.setDate(startDate.getDate() - day + 1); // Mundur 7 hari
-```
-
-**Impact:** Low - Filter mingguan bisa menampilkan range yang salah jika anchor date = Minggu
-
----
-
-### 🟡 MEDIUM BUGS
-
-#### 4. **Image Upload Without Supabase Check**
-**Lokasi:** `handleImageFile()` function
-**Masalah:** Function tidak cek apakah Supabase configured sebelum upload. Bisa error di tengah proses.
-
-**Impact:** Low - Sudah ada check di `handleBulkImageFiles` tapi tidak di single image upload
-
----
-
-#### 5. **Duplicate Stock Entry Possible**
-**Lokasi:** `addHat()` dan `makeHat()` - code generation
-**Masalah:** Code topi generate pakai `HT${hats.length + 1}` yang bisa duplikat jika:
-- Ada 10 item, lalu hapus 1 → length = 9
-- Tambah item baru → code = HT0010
-- Tapi sudah ada HT0010 sebelumnya
-
-**Impact:** Medium - Bisa ada duplikat code
-
----
-
-#### 6. **Platform Default Empty String**
-**Lokasi:** Type definition `Hat` - platform default = ""
-**Masalah:** Di beberapa tempat cek `hat.platform || "Lainnya"` tapi di type definition default-nya empty string, tidak konsisten
-
-**Impact:** Low - UI inconsistency minor
-
----
-
-### 🟢 MINOR ISSUES
-
-#### 7. **No Input Validation on Sold Price**
-**Masalah:** User bisa input harga jual 0 atau bahkan negatif
-**Impact:** Low - Bisa bikin data kotor
-
-#### 8. **No Confirmation on Bulk Delete Images**
-**Masalah:** Tombol "Hapus Semua" gambar bulk langsung delete tanpa konfirmasi
-**Impact:** Low - Accidental deletion possible
-
-#### 9. **Camera Permission Error Handling**
-**Masalah:** Error message bisa lebih user-friendly
-**Impact:** Very Low - UX polish
-
----
-
-## 💡 IMPROVEMENTS YANG DISARANKAN
-
-### Performance
-1. **Memoize expensive calculations** - Chart data calculations bisa di-optimize
-2. **Debounce search input** - Search query langsung filter, bisa di-debounce
-3. **Lazy load images** - Pakai next/image loading="lazy" untuk performa
-
-### UX Enhancements
-1. **Loading states** - Tambah skeleton loader saat fetch data
-2. **Success notifications** - Toast notifications untuk user feedback
-3. **Keyboard shortcuts** - Tambah shortcuts untuk power users (misal: Ctrl+N = new item)
-4. **Export to Excel** - Export laporan ke Excel/CSV
-
-### Data Integrity
-1. **Prevent negative stock** - Validation agar stock tidak bisa minus
-2. **Transaction log** - Audit trail untuk semua perubahan data
-3. **Backup reminder** - Reminder untuk backup database
-
-### Security
-1. **Rate limiting** - Batasi login attempts
-2. **Session timeout** - Auto logout setelah idle
-3. **Input sanitization** - Escape HTML di user input
-
----
-
-## 🔧 PERHITUNGAN YANG PERLU DICEK
-
-### ✅ BENAR:
-- Profit calculation: `revenue - cost - operational costs` ✅
-- Allocation percentages: Always sum to 100% ✅
-- Cash bisnis: Sum of 3 wallets (Putar Modal + Owner + Tabungan) ✅
-- Owner debt tracking ✅
-
-### ⚠️ PERLU PERHATIAN:
-1. **Restock calculation** - `sudahDiRestock` hanya hitung barang yang dibeli SETELAH penjualan pertama
-   - Ini sudah benar secara logic, tapi bisa membingungkan user
-   - Suggestion: Tambah tooltip explanation
-
-2. **Modal Awal vs Total Investment** - Modal awal frozen setelah penjualan pertama
-   - Ini design choice yang valid, tapi perlu dokumentasi jelas
-   - Suggestion: Rename jadi "Modal Startup" untuk clarity
-
----
-
-## 📋 PRIORITY FIXES
-
-### HIGH PRIORITY
-1. ✅ Fix stock quantity pada bulk add
-2. ✅ Fix code generation untuk prevent duplicate
-3. ✅ Add Supabase check di single image upload
-
-### MEDIUM PRIORITY
-4. Add input validation (min/max values)
-5. Add confirmation dialogs for destructive actions
-6. Improve error messages
-
-### LOW PRIORITY
-7. Performance optimizations
-8. Additional features (export, shortcuts, etc)
-
----
-
-## 🎯 KESIMPULAN
-
-**Overall Score: 8.5/10** 🌟
-
-Aplikasi sudah sangat solid dengan:
-- ✅ Perhitungan keuangan yang akurat
-- ✅ UX yang baik
-- ✅ Responsive design
-- ✅ Good code organization
-
-Yang perlu diperbaiki mostly minor bugs dan UX improvements, tidak ada critical security issues atau major logic errors.
-
-**Rekomendasi:** Fix high priority items dulu, sisanya bisa gradually improved.
+Persentase alokasi dompet masih disimpan di browser, belum disinkronkan atau
+dipisahkan per workspace. Alokasi dapat berbeda antarperangkat/akun; laba total
+tidak bergantung persentase ini. Sinkronisasi konfigurasi, ledger pembelian/
+penyesuaian, saldo awal eksplisit, dan backup terjadwal tetap merupakan pekerjaan
+lanjutan. Audit ini tidak menyatakan saldo fisik/bank sudah seluruhnya cocok.

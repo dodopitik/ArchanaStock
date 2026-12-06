@@ -7,13 +7,26 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Table = "hats" | "expenses";
 type DataRow = { id: string; [key: string]: unknown };
 type WorkspacePage = { pagination: Pagination } & Partial<Record<Table, DataRow[]>>;
-type WorkspaceCount = { total: number; snapshotAt: string };
+type WorkspaceCount = { total: number; snapshotAt: string; revision?: string };
+
+export async function workspaceRevision(client: SupabaseClient, workspaceId: string) {
+  const result = await client.rpc("archana_workspace_revision", { p_workspace_id: workspaceId });
+  // Read-only compatibility while migration is pending. Mutations never fall back to non-atomic writes.
+  if (result.error?.code === "PGRST202") return undefined;
+  if (result.error || typeof result.data !== "string" || !/^\d+$/.test(result.data)) throw new IncompleteDataError("Gagal memeriksa revisi database.");
+  return result.data;
+}
 
 export async function readWorkspacePage(
   client: SupabaseClient, table: Table, workspaceId: string, params: URLSearchParams,
 ): Promise<WorkspacePage | WorkspaceCount> {
   const snapshotAt = params.get("snapshot") || new Date().toISOString();
   const after = params.get("after");
+  const revision = await workspaceRevision(client, workspaceId);
+  if (params.has("revision") && params.get("revision") !== revision) throw new IncompleteDataError();
+  const checkRevision = async () => {
+    if (await workspaceRevision(client, workspaceId) !== revision) throw new IncompleteDataError();
+  };
   if (!Number.isFinite(Date.parse(snapshotAt)) || (after && !UUID.test(after))) {
     throw new Error("Parameter halaman data tidak valid.");
   }
@@ -23,7 +36,8 @@ export async function readWorkspacePage(
     const { count, error } = await baseCount();
     if (error) throw new Error(error.message);
     if (count === null) throw new IncompleteDataError();
-    return { total: count, snapshotAt };
+    await checkRevision();
+    return { total: count, snapshotAt, revision };
   }
   let query = client.from(table).select("*", { count: "exact" })
     .eq("user_id", workspaceId).lte("created_at", snapshotAt)
@@ -37,10 +51,11 @@ export async function readWorkspacePage(
   const totalResult = after ? await baseCount() : { count: page.count, error: null };
   if (totalResult.error) throw new Error(totalResult.error.message);
   if (totalResult.count === null) throw new IncompleteDataError();
+  await checkRevision();
   return {
     [table]: page.data,
     pagination: {
-      snapshotAt, total: totalResult.count,
+      snapshotAt, total: totalResult.count, revision,
       nextCursor: page.data.length < page.count ? String(page.data.at(-1)!.id) : null,
     },
   };
@@ -48,21 +63,24 @@ export async function readWorkspacePage(
 
 /** Also used by the backup/verification CLI; no unpaginated reads. */
 export async function readCompleteWorkspace<T extends { id: string }>(
-  client: SupabaseClient, table: Table, workspaceId: string, snapshotAt?: string,
+  client: SupabaseClient, table: Table, workspaceId: string, snapshotAt?: string, revision?: string,
 ) {
-  return collectCompleteData<T>(async (cursor, snapshot) => {
+  return collectCompleteData<T>(async (cursor, snapshot, version) => {
     const params = new URLSearchParams();
     if (cursor) params.set("after", cursor);
     if (snapshot) params.set("snapshot", snapshot);
+    if (version !== undefined) params.set("revision", version);
     const result = await readWorkspacePage(client, table, workspaceId, params);
     if (!("pagination" in result)) throw new IncompleteDataError();
     return { rows: result[table] as T[], pagination: result.pagination };
-  }, async (snapshot) => {
+  }, async (snapshot, version) => {
+    const params = new URLSearchParams({ snapshot, countOnly: "1" });
+    if (version !== undefined) params.set("revision", version);
     const result = await readWorkspacePage(client, table, workspaceId,
-      new URLSearchParams({ snapshot, countOnly: "1" }));
+      params);
     if (!("total" in result)) throw new IncompleteDataError();
     return result.total;
-  }, snapshotAt);
+  }, snapshotAt, revision);
 }
 
 /** Existing tabs expect GET without parameters to contain the entire collection. */
@@ -77,7 +95,7 @@ export async function readWorkspaceResponse(
   result.rows.sort((a, b) => String(b[orderField] || "").localeCompare(String(a[orderField] || "")) || b.id.localeCompare(a.id));
   const response = {
     [table]: result.rows, complete: true,
-    pagination: { total: result.total, snapshotAt: result.snapshotAt, nextCursor: null },
+    pagination: { total: result.total, snapshotAt: result.snapshotAt, revision: result.revision, nextCursor: null },
   };
   // Ask old clients to reload before reaching the hosting response-size limit.
   // Never "solve" an oversized response by returning only some records.
