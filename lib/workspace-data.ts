@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { collectCompleteData, IncompleteDataError, type Pagination } from "./complete-data";
+import { REVISION_HEADER } from "./workspace-snapshot";
 
 export const DATA_PAGE_SIZE = 250;
 export const PRIVATE_DATA_HEADERS = { "Cache-Control": "private, no-store, max-age=0" };
@@ -17,12 +18,22 @@ export async function workspaceRevision(client: SupabaseClient, workspaceId: str
   return result.data;
 }
 
+export async function confirmedWrite(request: Request, client: SupabaseClient, workspaceId: string, result: unknown) {
+  const headers = new Headers(PRIVATE_DATA_HEADERS);
+  if (request.headers.has(REVISION_HEADER)) {
+    // A failed verification must never turn an already committed write into a failed save.
+    const revision = await workspaceRevision(client, workspaceId).catch(() => undefined);
+    if (revision !== undefined) headers.set(REVISION_HEADER, revision);
+  }
+  return Response.json(result, { headers });
+}
+
 export async function readWorkspacePage(
   client: SupabaseClient, table: Table, workspaceId: string, params: URLSearchParams,
 ): Promise<WorkspacePage | WorkspaceCount> {
-  const snapshotAt = params.get("snapshot") || new Date().toISOString();
   const after = params.get("after");
   const revision = await workspaceRevision(client, workspaceId);
+  const snapshotAt = params.get("snapshot") || new Date().toISOString();
   if (params.has("revision") && params.get("revision") !== revision) throw new IncompleteDataError();
   const checkRevision = async () => {
     if (await workspaceRevision(client, workspaceId) !== revision) throw new IncompleteDataError();
@@ -43,12 +54,12 @@ export async function readWorkspacePage(
     .eq("user_id", workspaceId).lte("created_at", snapshotAt)
     .order("id", { ascending: true }).limit(DATA_PAGE_SIZE);
   if (after) query = query.gt("id", after);
-  const page = await query;
+  const [page, fullCount] = await Promise.all([query, after ? baseCount() : null]);
   if (page.error) throw new Error(page.error.message);
   if (page.count === null || !page.data || (page.count > 0 && !page.data.length)) {
     throw new IncompleteDataError();
   }
-  const totalResult = after ? await baseCount() : { count: page.count, error: null };
+  const totalResult = fullCount ?? page;
   if (totalResult.error) throw new Error(totalResult.error.message);
   if (totalResult.count === null) throw new IncompleteDataError();
   await checkRevision();

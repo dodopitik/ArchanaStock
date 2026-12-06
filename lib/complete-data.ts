@@ -63,13 +63,11 @@ export async function collectCompleteData<T extends { id: string }>(
   return { rows, total: expected, snapshotAt: snapshot, revision, complete: true as const };
 }
 
-export async function fetchCompleteData<T extends { id: string }>(
+function collectionReader<T extends { id: string }>(
   endpoint: string,
   key: string,
   token: string,
   signal?: AbortSignal,
-  snapshotAt?: string,
-  revision?: string,
 ) {
   async function read(params: URLSearchParams) {
     const response = await fetch(`${endpoint}?${params}`, {
@@ -79,17 +77,42 @@ export async function fetchCompleteData<T extends { id: string }>(
     if (!response.ok) throw new Error(result.error || "Gagal memuat data dari server.");
     return result;
   }
-  return collectCompleteData<T>(async (cursor, snapshot, version) => {
+  async function page(cursor: string | null, snapshot?: string, version?: string): Promise<DataPage<T>> {
     const params = new URLSearchParams({ paged: "1" });
     if (cursor) params.set("after", cursor);
     if (snapshot) params.set("snapshot", snapshot);
     if (version !== undefined) params.set("revision", version);
     const result = await read(params);
     return { rows: result[key], pagination: result.pagination };
-  }, async (snapshot, version) => {
+  }
+  async function count(snapshot: string, version?: string): Promise<number> {
     const params = new URLSearchParams({ snapshot, countOnly: "1" });
     if (version !== undefined) params.set("revision", version);
     const result = await read(params);
+    if (result.snapshotAt !== snapshot || result.revision !== version) throw new IncompleteDataError();
     return result.total;
-  }, snapshotAt, revision);
+  }
+  return { page, count };
+}
+
+export function fetchCompleteData<T extends { id: string }>(
+  endpoint: string, key: string, token: string, signal?: AbortSignal, snapshotAt?: string, revision?: string,
+) {
+  const reader = collectionReader<T>(endpoint, key, token, signal);
+  return collectCompleteData(reader.page, reader.count, snapshotAt, revision);
+}
+
+export async function fetchWorkspaceSnapshot<H extends { id: string }, E extends { id: string }>(token: string, signal?: AbortSignal) {
+  const hats = collectionReader<H>("/api/hats", "hats", token, signal);
+  const first = await hats.page(null);
+  if (!first.pagination) throw new IncompleteDataError();
+  const { snapshotAt, revision } = first.pagination;
+  // The first page anchors both collections. Their remaining pages and final
+  // counts can now travel independently while checking the same server snapshot.
+  const [stock, expenses] = await Promise.all([
+    collectCompleteData((cursor, snapshot, version) => cursor ? hats.page(cursor, snapshot, version) : Promise.resolve(first), hats.count),
+    fetchCompleteData<E>("/api/expenses", "expenses", token, signal, snapshotAt, revision),
+  ]);
+  if (stock.revision !== expenses.revision || stock.snapshotAt !== expenses.snapshotAt) throw new IncompleteDataError();
+  return { hats: stock.rows, expenses: expenses.rows, snapshotAt, revision };
 }

@@ -1,7 +1,7 @@
 import { getWorkspace, jsonError, isOwner, parseStockQuantity, extractStoragePath, STORAGE_BUCKET } from "@/lib/supabase-admin";
 import { randomUUID } from "node:crypto";
 import { inventoryCode } from "@/lib/inventory-identity";
-import { PRIVATE_DATA_HEADERS, readWorkspaceResponse } from "@/lib/workspace-data";
+import { confirmedWrite, PRIVATE_DATA_HEADERS, readWorkspaceResponse } from "@/lib/workspace-data";
 import { validDate, validRupiah, validateHatCorrection } from "@/lib/hat-guards";
 import { businessDate, databaseError, readJsonObject, validUUID } from "@/lib/api-input";
 
@@ -38,7 +38,7 @@ export async function POST(request: Request) {
   }
   const { data, error } = await adminClient.from("hats").insert(safeRows).select("*");
   if (error) return databaseError(error);
-  return Response.json({ hats: data || [] });
+  return confirmedWrite(request, adminClient, workspaceUserId, { hats: data || [] });
 }
 
 export async function PATCH(request: Request) {
@@ -60,13 +60,13 @@ export async function PATCH(request: Request) {
         p_platform: sale.platform.trim(), p_sold_at: sale.sold_at, p_request_id: body.request_id, p_actor_id: requester.id,
       });
       if (error) return databaseError(error);
-      return Response.json(data);
+      return confirmedWrite(request, adminClient, workspaceUserId, data);
     }
     const { data, error } = await adminClient.rpc("archana_return_hat", {
       p_workspace_id: workspaceUserId, p_sale_id: id, p_request_id: body.request_id, p_actor_id: requester.id,
     });
     if (error) return databaseError(error);
-    return Response.json(data);
+    return confirmedWrite(request, adminClient, workspaceUserId, data);
   }
   if (body.action !== undefined) return jsonError("Aksi tidak dikenal.");
   if (!body.updates || typeof body.updates !== "object" || Array.isArray(body.updates)) return jsonError("Koreksi barang tidak valid.");
@@ -90,7 +90,7 @@ export async function PATCH(request: Request) {
     .eq("status", target.status).eq("stock_quantity", target.stock_quantity).select("*").maybeSingle();
   if (error) return databaseError(error);
   if (!data) return jsonError("Data berubah saat koreksi. Muat ulang dan coba lagi.", 409);
-  return Response.json({ hat: data });
+  return confirmedWrite(request, adminClient, workspaceUserId, { hat: data });
 }
 
 export async function DELETE(request: Request) {
@@ -108,5 +108,5 @@ export async function DELETE(request: Request) {
       .eq("user_id", workspaceUserId).eq("image_url", hat.image_url);
     if (!lookupError && count === 0) await adminClient.storage.from(STORAGE_BUCKET).remove([storagePath]);
   }
-  return Response.json({ ok: true });
+  return confirmedWrite(request, adminClient, workspaceUserId, { ok: true });
 }

@@ -1,4 +1,4 @@
-import { PRIVATE_DATA_HEADERS, readWorkspaceResponse } from "@/lib/workspace-data";
+import { confirmedWrite, PRIVATE_DATA_HEADERS, readWorkspaceResponse } from "@/lib/workspace-data";
 import { getWorkspace, jsonError, isOwner } from "@/lib/supabase-admin";
 import { validDate, validRupiah } from "@/lib/hat-guards";
 import { readJsonObject, businessDate, validUUID, databaseError } from "@/lib/api-input";
@@ -41,7 +41,7 @@ export async function POST(request: Request) {
 
   if (error) return databaseError(error);
 
-  return Response.json(data);
+  return confirmedWrite(request, adminClient, workspaceUserId, data);
 }
 
 export async function DELETE(request: Request) {
@@ -53,8 +53,9 @@ export async function DELETE(request: Request) {
   if (!body || !validUUID(body.id)) return jsonError("ID pengeluaran tidak valid.");
   const id = body.id;
 
-  const { error } = await adminClient.from("expenses").delete().eq("id", id).eq("user_id", workspaceUserId);
+  const { data, error } = await adminClient.from("expenses").delete().eq("id", id).eq("user_id", workspaceUserId).select("id").maybeSingle();
   if (error) return jsonError(error.message);
-
-  return Response.json({ ok: true });
+  // A second delete is a successful no-op, but cannot certify a one-row change.
+  if (!data) return Response.json({ ok: true }, { headers: PRIVATE_DATA_HEADERS });
+  return confirmedWrite(request, adminClient, workspaceUserId, { ok: true });
 }

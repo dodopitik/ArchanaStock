@@ -58,8 +58,13 @@ mengambil seluruh halaman di server agar tab versi lama tidak menerima hanya
 halaman pertama setelah deployment. Jika respons versi lama terlalu besar,
 API meminta muat ulang aplikasi, bukan mengembalikan sebagian data.
 
-Setelah transaksi tersimpan, data dimuat ulang. Perubahan dari perangkat lain
-terlihat setelah Refresh. Waktu pemeriksaan tampil di halaman. Batas waktu
+Setelah transaksi tersimpan, aplikasi memakai baris hasil penyimpanan dan
+memeriksa kenaikan revisi workspace. Jika kenaikannya mencakup perubahan lain
+atau transaksi dicoba ulang, aplikasi mengambil data lengkap. Pada database
+lama tanpa revisi, stok langsung menampilkan hasil penyimpanan. Dashboard,
+keuangan, laporan, dan ekspor memeriksa data lengkap saat dibuka setelah
+perubahan. Refresh dan unduh cadangan selalu mengambil data lengkap.
+Waktu pemeriksaan tampil di halaman. Batas waktu
 pemuatan mengecualikan baris baru yang dibuat setelah pemuatan dimulai; ini bukan
 snapshot transaksi PostgreSQL untuk perubahan pada baris lama. Untuk pelaporan
 yang konsisten saat kasir menulis bersamaan, migrasi integritas menambahkan revisi

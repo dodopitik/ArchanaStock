@@ -11,7 +11,7 @@ test("API mutations validate input, bind RPC scope/actor, reject stale stock and
   const { parseStockQuantity } = await import("../lib/supabase-admin");
   const owner = "11111111-1111-4111-8111-111111111111", staff = "22222222-2222-4222-8222-222222222222";
   const product = "33333333-3333-4333-8333-333333333333", key = "44444444-4444-4444-8444-444444444444";
-  let role = "Staff", missingMigration = false;
+  let role = "Staff", missingMigration = false, revisionUnavailable = false;
   const calls: { name: string; body: Record<string, unknown> }[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init), url = new URL(request.url);
@@ -24,6 +24,10 @@ test("API mutations validate input, bind RPC scope/actor, reject stale stock and
       return Response.json({ id, app_metadata: id === owner ? {} : { created_by: owner, role: "Admin" } });
     }
     if (url.pathname.startsWith("/rest/v1/rpc/")) {
+      if (url.pathname.endsWith("/archana_workspace_revision")) {
+        assert.deepEqual(await request.json(), { p_workspace_id: owner });
+        return revisionUnavailable ? Response.json({ message: "unavailable" }, { status: 400 }) : Response.json("42");
+      }
       if (missingMigration) return Response.json({ code: "PGRST202", message: "not found" }, { status: 404 });
       const name = url.pathname.split("/").at(-1)!, body = await request.json();
       calls.push({ name, body });
@@ -51,6 +55,15 @@ test("API mutations validate input, bind RPC scope/actor, reject stale stock and
   assert.equal((await hats.PATCH(request("PATCH", { id: product, action: "SELL", sale, request_id: key }))).status, 200);
   assert.equal(calls.at(-1)?.name, "archana_sell_hat");
   assert.equal(calls.at(-1)?.body.p_request_id, key);
+  for (const unavailable of [false, true]) {
+    revisionUnavailable = unavailable;
+    const write = request("PATCH", { id: product, action: "SELL", sale, request_id: key });
+    write.headers.set("X-Workspace-Revision", "include");
+    const receipt = await hats.PATCH(write);
+    assert.equal(receipt.status, 200, "verification failure cannot uncommit a successful write");
+    assert.equal(receipt.headers.get("X-Workspace-Revision"), unavailable ? null : "42");
+    assert.equal((await receipt.json()).sale.id, key);
+  }
   assert.equal((await hats.PATCH(request("PATCH", { id: product, action: "RETURN", request_id: key }))).status, 403);
   assert.equal((await hats.PATCH(request("PATCH", { id: product, updates: { stock_quantity: 9 }, expected_stock_quantity: 1 }))).status, 409);
   const expense = { label: "Plastik", amount: 10000, type: "operational", expense_date: "2026-12-06", request_id: key };

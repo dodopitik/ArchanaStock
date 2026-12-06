@@ -45,10 +45,12 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import type { User as SessionUser } from "@supabase/supabase-js";
+import { applyConfirmedChanges, REVISION_HEADER, type DbHat, type DbExpense, type WorkspaceSnapshot, type WorkspaceChanges } from "@/lib/workspace-snapshot";
 import { createStockReport } from "@/lib/stock-report";
-import { fetchCompleteData } from "@/lib/complete-data";
+import { fetchWorkspaceSnapshot } from "@/lib/complete-data";
 import { summarizeFinancialData } from "@/lib/financial-summary";
-import { inventoryCode } from "@/lib/inventory-identity";
+import { displayInventoryCode, inventoryCode } from "@/lib/inventory-identity";
 import { summarizeBusinessFinance, getPurchasedQuantity } from "@/lib/business-finance";
 import { DEFAULT_FINANCE_CONFIG, getCurrentConfig, validFinanceConfig, type FinanceConfig, type FinanceConfigEntry } from "@/lib/finance-config";
 
@@ -71,22 +73,6 @@ type Hat = {
   image: string | null;
   inventoryHatId: string | null;
   createdAt: string | null;
-};
-
-type DbHat = {
-  id: string;
-  code: string;
-  name: string;
-  cost_price: number;
-  stock_quantity?: number | null;
-  status: HatStatus;
-  sold_price: number | null;
-  platform: string | null;
-  bought_at: string;
-  sold_at: string | null;
-  image_url: string | null;
-  inventory_hat_id?: string | null;
-  created_at?: string | null;
 };
 
 type ManagedUser = {
@@ -133,7 +119,7 @@ type ReportFormState = {
   soldAt: string;
 };
 
-type ExpenseType = "owner_draw" | "operational" | "owner_capital" | "savings_deposit" | "savings_withdraw";
+type ExpenseType = DbExpense["type"];
 
 type Expense = {
   id: string;
@@ -141,14 +127,6 @@ type Expense = {
   amount: number;
   type: ExpenseType;
   date: string;
-};
-
-type DbExpense = {
-  id: string;
-  label: string;
-  amount: number;
-  type: ExpenseType;
-  expense_date: string;
 };
 
 type ExpenseFormState = {
@@ -316,12 +294,6 @@ function mapDbExpense(row: DbExpense): Expense {
   };
 }
 
-async function getAccessToken(supabase: ReturnType<typeof getSupabaseClient>) {
-  if (!supabase) return null;
-  const { data } = await supabase.auth.getSession();
-  return data.session?.access_token || null;
-}
-
 function canManageUsers(user: AuthLikeUser | null | undefined) {
   if (!user) return false;
   const createdBy = user.app_metadata?.created_by;
@@ -366,12 +338,9 @@ function parseBulkItems(value: string): BulkItem[] {
     .filter((item): item is BulkItem => Boolean(item));
 }
 
+const rupiahFormatter = new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 });
 function formatRupiah(value: number | null | undefined) {
-  return new Intl.NumberFormat("id-ID", {
-    style: "currency",
-    currency: "IDR",
-    maximumFractionDigits: 0,
-  }).format(value || 0);
+  return rupiahFormatter.format(value || 0);
 }
 
 function toDateInputValue(date: Date) {
@@ -997,7 +966,33 @@ function LoginScreen({
   );
 }
 
+function sessionKey(user: SessionUser) {
+  return [user.id, user.app_metadata.created_by || user.id, user.app_metadata.role || ""].join("/");
+}
+
 export default function ThriftHatInventoryApp() {
+  const [user, setUser] = useState<SessionUser | null | undefined>(undefined);
+  const [sessionMessage, setSessionMessage] = useState("");
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client) return;
+    const { data } = client.auth.onAuthStateChange((_event, session) => {
+      if (session?.user.app_metadata.status === "INACTIVE") {
+        setUser(null);
+        setSessionMessage("User ini sedang nonaktif. Hubungi admin toko.");
+        setTimeout(() => void client.auth.signOut(), 0);
+        return;
+      }
+      if (session) setSessionMessage("");
+      setUser(session?.user ?? null);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+  if (isSupabaseConfigured && user === undefined) return <main className="min-h-screen bg-slate-100" />;
+  return <InventoryWorkspace key={user ? sessionKey(user) : "guest"} user={user ?? null} sessionMessage={sessionMessage} />;
+}
+
+function InventoryWorkspace({ user, sessionMessage }: { user: SessionUser | null; sessionMessage: string }) {
   const mounted = useSyncExternalStore(subscribeToClientReady, getClientSnapshot, getServerSnapshot);
   const [darkMode, setDarkMode] = useState(() => {
     if (typeof window === "undefined") return false;
@@ -1014,6 +1009,7 @@ export default function ThriftHatInventoryApp() {
   const [soldModal, setSoldModal] = useState<Hat | null>(null);
   const [editModal, setEditModal] = useState<Hat | null>(null);
   const [reportEditModal, setReportEditModal] = useState<Hat | null>(null);
+  const [reportCancelModal, setReportCancelModal] = useState<Hat | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [editForm, setEditForm] = useState<FormState>(emptyForm);
   const [reportForm, setReportForm] = useState<ReportFormState>(emptyReportForm);
@@ -1048,15 +1044,21 @@ export default function ThriftHatInventoryApp() {
   });
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [currentUser, setCurrentUser] = useState<string | null>(null);
-  const [canManageUserMenu, setCanManageUserMenu] = useState(false);
-  const [canManageReportActions, setCanManageReportActions] = useState(false);
+  const [demoUser, setDemoUser] = useState<string | null>(null);
+  const currentUser = user?.user_metadata.name || user?.user_metadata.username || user?.email || demoUser;
+  const canManageUserMenu = canManageUsers(user);
+  const canManageReportActions = canManageReports(user) || Boolean(demoUser);
   const [loading, setLoading] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataReady, setDataReady] = useState(!isSupabaseConfigured);
+  const [needsFullCheck, setNeedsFullCheck] = useState(false);
   const [dataError, setDataError] = useState("");
+  const [writeError, setWriteError] = useState("");
   const [dataCheckedAt, setDataCheckedAt] = useState<string | null>(null);
   const dataRequestRef = useRef({ id: 0, controller: null as AbortController | null });
+  const snapshotRef = useRef<WorkspaceSnapshot | null>(null);
+  const workspaceMounted = useRef(false);
+  const writeBusy = useRef(false);
   const saleAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
   const returnAttemptsRef = useRef(new Map<string, string>());
   const transactionBusyRef = useRef(false);
@@ -1065,7 +1067,7 @@ export default function ThriftHatInventoryApp() {
   const stockBusyRef = useRef(false);
   const [message, setMessage] = useState("");
   const [dbMessage, setDbMessage] = useState(isSupabaseConfigured ? "Menunggu login Supabase." : "Mode demo lokal.");
-  const [savingAction, setSavingAction] = useState<"single" | "bulk" | "sold" | "sold-print" | "edit" | "user" | "report-edit" | "report-cancel" | null>(null);
+  const [savingAction, setSavingAction] = useState<"single" | "bulk" | "sold" | "sold-print" | "edit" | "user" | "report-edit" | "report-cancel" | "expense" | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [userDetailModal, setUserDetailModal] = useState<ManagedUser | null>(null);
@@ -1083,7 +1085,13 @@ export default function ThriftHatInventoryApp() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
 
   const supabase = useMemo(() => getSupabaseClient(), []);
-  const canUseFinancialData = !supabase || (dataReady && !dataLoading && !dataError);
+  const scope = user ? sessionKey(user) : null;
+  const workspaceToken = useCallback(async () => {
+    const session = (await supabase?.auth.getSession())?.data.session;
+    return session && sessionKey(session.user) === scope && workspaceMounted.current ? session.access_token : null;
+  }, [scope, supabase]);
+  const reportNeedsRefresh = needsFullCheck && (activeView === "dashboard" || activeView === "reports" || activeView === "finance");
+  const canUseFinancialData = !supabase || (dataReady && !dataLoading && !dataError && !reportNeedsRefresh);
 
   useEffect(() => {
     let lastScrollY = window.scrollY;
@@ -1115,9 +1123,11 @@ export default function ThriftHatInventoryApp() {
 
   const stats = useMemo(() => summarizeBusinessFinance(hats, expenses, configHistory), [hats, expenses, configHistory]);
 
-  const availableHats = hats
-    .filter((hat) => hat.status === "AVAILABLE" && hat.stockQuantity > 0)
-    .filter((hat) => `${hat.code} ${hat.name}`.toLowerCase().includes(query.toLowerCase()));
+  const availableHats = useMemo(() => {
+    const search = query.toLowerCase();
+    return hats.filter(hat => hat.status === "AVAILABLE" && hat.stockQuantity > 0 &&
+      `${hat.code} ${displayInventoryCode(hat.code)} ${hat.name}`.toLowerCase().includes(search));
+  }, [hats, query]);
 
   const soldHats = useMemo(
     () =>
@@ -1132,7 +1142,7 @@ export default function ThriftHatInventoryApp() {
       soldHats.filter((hat) => {
         const isInPeriod = activeReportRange.isAll || Boolean(hat.soldAt && hat.soldAt >= activeReportRange.start && hat.soldAt <= activeReportRange.end);
         const normalizedQuery = reportQuery.trim().toLowerCase();
-        const matchesQuery = !normalizedQuery || `${hat.code} ${hat.name} ${hat.platform}`.toLowerCase().includes(normalizedQuery);
+        const matchesQuery = !normalizedQuery || `${hat.code} ${displayInventoryCode(hat.code)} ${hat.name} ${hat.platform}`.toLowerCase().includes(normalizedQuery);
         return isInPeriod && matchesQuery;
       }),
     [activeReportRange, reportQuery, soldHats]
@@ -1340,10 +1350,8 @@ export default function ThriftHatInventoryApp() {
         : "grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4";
 
   const loadUsers = useCallback(async () => {
-    if (!supabase) return;
-
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData.session?.access_token;
+    if (!canManageUserMenu) return;
+    const token = await workspaceToken();
     if (!token) return;
 
     const response = await fetch("/api/users", {
@@ -1357,44 +1365,108 @@ export default function ThriftHatInventoryApp() {
     }
 
     setUsers((result.users || []).map((row: ApiManagedUser) => mapApiManagedUser(row)));
-  }, [supabase]);
+  }, [canManageUserMenu, workspaceToken]);
+
+  const publishSnapshot = useCallback((snapshot: WorkspaceSnapshot) => {
+    const previous = snapshotRef.current;
+    if (snapshot.hats !== previous?.hats) {
+      setHats(snapshot.hats.map(mapDbHat).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "") || b.id.localeCompare(a.id)));
+    }
+    if (snapshot.expenses !== previous?.expenses) {
+      setExpenses(snapshot.expenses.map(mapDbExpense).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)));
+    }
+    snapshotRef.current = snapshot;
+    setNeedsFullCheck(Boolean(snapshot.needsFullCheck));
+    setDataCheckedAt(snapshot.snapshotAt);
+    setDataReady(true);
+  }, []);
 
   const refreshData = useCallback(async () => {
-    if (!supabase) return null;
+    if (!supabase || !workspaceMounted.current) return null;
     dataRequestRef.current.controller?.abort();
     const controller = new AbortController();
     const id = dataRequestRef.current.id + 1;
     dataRequestRef.current = { id, controller };
+    snapshotRef.current = null;
     setDataReady(false);
     setDataError("");
     setDataLoading(true);
     try {
-      const token = await getAccessToken(supabase);
+      const token = await workspaceToken();
       if (!token) throw new Error("Sesi login berakhir. Silakan login kembali.");
-      const loadedHats = await fetchCompleteData<DbHat>("/api/hats", "hats", token, controller.signal);
-      const loadedExpenses = await fetchCompleteData<DbExpense>("/api/expenses", "expenses", token, controller.signal, loadedHats.snapshotAt, loadedHats.revision);
-      summarizeFinancialData(loadedHats.rows, loadedExpenses.rows);
+      const snapshot = await fetchWorkspaceSnapshot<DbHat, DbExpense>(token, controller.signal);
+      summarizeFinancialData(snapshot.hats, snapshot.expenses);
       if (dataRequestRef.current.id !== id || controller.signal.aborted) return null;
-      const snapshot = { hats: loadedHats.rows, expenses: loadedExpenses.rows, snapshotAt: loadedHats.snapshotAt };
       // Commit both collections together, only after every page has been verified.
-      setHats(snapshot.hats.map(mapDbHat).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "") || b.id.localeCompare(a.id)));
-      setExpenses(snapshot.expenses.map(mapDbExpense).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)));
-      setDataCheckedAt(snapshot.snapshotAt);
-      setDataReady(true);
-      setDbMessage(`${loadedHats.total} data barang dan ${loadedExpenses.total} pengeluaran dimuat lengkap.${loadedHats.revision === undefined ? " Pengaman transaksi database belum terpasang." : " Revisi database terverifikasi."}`);
-      void loadUsers().catch(() => setDbMessage("Data keuangan lengkap. Daftar user gagal dimuat; coba Refresh."));
+      publishSnapshot(snapshot);
+      setDbMessage(`${snapshot.hats.length} data barang dan ${snapshot.expenses.length} pengeluaran dimuat lengkap.${snapshot.revision === undefined ? " Pengaman transaksi database belum terpasang." : " Revisi database terverifikasi."}`);
       return snapshot;
     } catch (error) {
       if (dataRequestRef.current.id === id && !controller.signal.aborted) {
         const message = error instanceof Error ? error.message : "Gagal memuat seluruh data.";
         setDataError(message);
         setDbMessage(message);
+        controller.abort();
       }
       return null;
     } finally {
       if (dataRequestRef.current.id === id) setDataLoading(false);
     }
-  }, [loadUsers, supabase]);
+  }, [publishSnapshot, supabase, workspaceToken]);
+
+  async function writeWorkspace<R>(
+    table: "hats" | "expenses", method: "POST" | "PATCH" | "DELETE", body: object,
+    changes: (result: R) => WorkspaceChanges | null, retry = false,
+  ): Promise<{ ok: true; data: R } | { ok: false; status: number }> {
+    const base = snapshotRef.current;
+    if (writeBusy.current || !base) {
+      setDbMessage("Tunggu proses sebelumnya selesai, lalu coba lagi.");
+      return { ok: false, status: 0 };
+    }
+    writeBusy.current = true;
+    setWriteError("");
+    try {
+      const token = await workspaceToken();
+      if (!token) {
+        setWriteError("Sesi login berakhir. Silakan login kembali.");
+        return { ok: false, status: 401 };
+      }
+      const response = await fetch(`/api/${table}`, {
+        method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`,
+          ...(base.revision !== undefined && { [REVISION_HEADER]: "include" }) },
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!workspaceMounted.current) return { ok: false, status: 0 };
+      if (!response.ok) {
+        if (response.status === 409 || response.status === 404 ||
+            (table === "hats" && method === "POST" && response.status >= 500)) await refreshData();
+        setWriteError(result.error || "Penyimpanan gagal. Periksa data dan coba lagi.");
+        return { ok: false, status: response.status };
+      }
+      // An idempotent retry may return a historical receipt. Only a fresh write
+      // against the same verified baseline can advance the snapshot locally.
+      let next: WorkspaceSnapshot | null = null;
+      if (!retry && snapshotRef.current === base) {
+        try {
+          const patch = changes(result);
+          if (patch) next = applyConfirmedChanges(base, response.headers.get(REVISION_HEADER), patch);
+        } catch {
+          // Missing rows or invalid financial values must be checked against the database.
+        }
+      }
+      if (next) publishSnapshot(next);
+      else await refreshData();
+      return workspaceMounted.current ? { ok: true, data: result } : { ok: false, status: 0 };
+    } catch {
+      // The server may already have committed. Reconcile before allowing a new write.
+      await refreshData();
+      setWriteError("Hasil penyimpanan belum terkonfirmasi. Periksa data sebelum mencoba lagi.");
+      return { ok: false, status: 503 };
+    } finally {
+      writeBusy.current = false;
+    }
+  }
 
   async function downloadDataBackup() {
     const snapshot = supabase ? await refreshData() : null;
@@ -1421,8 +1493,7 @@ export default function ThriftHatInventoryApp() {
 
     if (!supabase) {
       window.localStorage.setItem("archana-caps-demo-user", email);
-      setCurrentUser(email);
-      setCanManageReportActions(true);
+      setDemoUser(email);
       setDbMessage("Mode demo lokal. Data belum tersimpan ke database.");
       setLoading(false);
       return;
@@ -1436,20 +1507,6 @@ export default function ThriftHatInventoryApp() {
       const result = await supabase.auth.signInWithPassword({ email: inputTrimmed, password });
       if (result.error) {
         setMessage(getAuthErrorMessage(result.error.message));
-      } else if (result.data.user?.app_metadata?.status === "INACTIVE") {
-        await supabase.auth.signOut();
-        setMessage("User ini sedang nonaktif. Hubungi admin toko.");
-      } else {
-        const displayName =
-          result.data.user?.user_metadata?.name ||
-          result.data.user?.user_metadata?.username ||
-          result.data.user?.email ||
-          inputTrimmed;
-        setCurrentUser(displayName);
-        setCanManageUserMenu(canManageUsers(result.data.user));
-        setCanManageReportActions(canManageReports(result.data.user));
-        if (!canManageUsers(result.data.user)) setActiveView("dashboard");
-        setDbMessage("Login berhasil.");
       }
       setLoading(false);
       return;
@@ -1480,110 +1537,50 @@ export default function ThriftHatInventoryApp() {
     const result = await supabase.auth.signInWithPassword({ email: loginEmail, password });
     if (result.error) {
       setMessage("Username atau password salah.");
-    } else if (result.data.user?.app_metadata?.status === "INACTIVE") {
-      await supabase.auth.signOut();
-      setMessage("User ini sedang nonaktif. Hubungi admin toko.");
-    } else {
-      const displayName =
-        result.data.user?.user_metadata?.name ||
-        result.data.user?.user_metadata?.username ||
-        result.data.user?.email ||
-        inputTrimmed;
-      setCurrentUser(displayName);
-      setCanManageUserMenu(canManageUsers(result.data.user));
-      setCanManageReportActions(canManageReports(result.data.user));
-      if (!canManageUsers(result.data.user)) setActiveView("dashboard");
-      setDbMessage("Login berhasil.");
     }
 
     setLoading(false);
   }
 
   async function logout() {
-    dataRequestRef.current.controller?.abort();
-    dataRequestRef.current.id++;
-    setDataReady(false);
-    setDataLoading(false);
-    setDataError("");
-    setDataCheckedAt(null);
-    setExpenses([]);
-    if (supabase) await supabase.auth.signOut();
+    if (supabase) {
+      await supabase.auth.signOut();
+      return;
+    }
     window.localStorage.removeItem("archana-caps-demo-user");
-    setCurrentUser(null);
-    setCanManageUserMenu(false);
-    setCanManageReportActions(false);
+    setDemoUser(null);
     setHats(initialHats);
+    setExpenses([]);
     setUsers(initialUsers);
     setActiveView("dashboard");
     setLogoutConfirmOpen(false);
   }
 
   useEffect(() => {
-    if (!supabase) {
-      const demoUser = window.localStorage.getItem("archana-caps-demo-user");
-      if (demoUser) {
-        queueMicrotask(() => {
-          setCurrentUser(demoUser);
-          setCanManageReportActions(true);
-        });
-      }
-      return;
+    let active = true;
+    workspaceMounted.current = true;
+    if (scope) {
+      queueMicrotask(() => { if (active) void refreshData(); });
+    } else if (!supabase) {
+      const savedUser = window.localStorage.getItem("archana-caps-demo-user");
+      queueMicrotask(() => { if (active) setDemoUser(savedUser); });
     }
-
-    supabase.auth.getSession().then(({ data }) => {
-      if (data.session?.user.app_metadata?.status === "INACTIVE") {
-        void supabase.auth.signOut();
-        setMessage("User ini sedang nonaktif. Hubungi admin toko.");
-        return;
-      }
-      setCurrentUser(data.session?.user.email || null);
-      setCanManageUserMenu(canManageUsers(data.session?.user));
-      setCanManageReportActions(canManageReports(data.session?.user));
-      if (!canManageUsers(data.session?.user)) setActiveView("dashboard");
-    });
-
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!session) {
-        // Logout — reset semua state
-        setCurrentUser(null);
-        setCanManageUserMenu(false);
-        setCanManageReportActions(false);
-        dataRequestRef.current.controller?.abort();
-        dataRequestRef.current.id++;
-        setHats([]);
-        setExpenses([]);
-        setDataReady(false);
-        setDataLoading(false);
-        setDataError("");
-        setDataCheckedAt(null);
-        return;
-      }
-      if (session.user.app_metadata?.status === "INACTIVE") {
-        void supabase.auth.signOut();
-        setCurrentUser(null);
-        setCanManageUserMenu(false);
-        setCanManageReportActions(false);
-        setMessage("User ini sedang nonaktif. Hubungi admin toko.");
-        return;
-      }
-      const displayName =
-        session.user.user_metadata?.name ||
-        session.user.user_metadata?.username ||
-        session.user.email ||
-        "";
-      setCurrentUser(displayName || null);
-      setCanManageUserMenu(canManageUsers(session.user));
-      setCanManageReportActions(canManageReports(session.user));
-      if (!canManageUsers(session.user)) setActiveView("dashboard");
-    });
-
-    return () => listener.subscription.unsubscribe();
-  }, [supabase]);
+    return () => {
+      active = false;
+      workspaceMounted.current = false;
+      dataRequestRef.current.controller?.abort();
+      dataRequestRef.current.id++;
+    };
+  }, [refreshData, scope, supabase]);
 
   useEffect(() => {
-    if (!currentUser || !supabase) return;
-    queueMicrotask(() => void refreshData());
-  }, [currentUser, refreshData, supabase]);
+    if (reportNeedsRefresh) queueMicrotask(() => void refreshData());
+  }, [reportNeedsRefresh, refreshData]);
+
+  function manualRefresh() {
+    void refreshData();
+    if (activeView === "users") void loadUsers().catch(() => setDbMessage("Daftar user gagal dimuat. Coba Refresh."));
+  }
 
   useEffect(() => {
     const video = liveVideoRef.current;
@@ -1636,61 +1633,49 @@ export default function ThriftHatInventoryApp() {
     if (!expenseForm.label.trim() || !expenseForm.amount) return;
     if (expenseBusyRef.current) return;
     expenseBusyRef.current = true;
+    setSavingAction("expense");
     try {
-
-    const payload = {
-      label: expenseForm.label.trim(),
-      amount: Number(expenseForm.amount),
-      type: expenseForm.type,
-      expense_date: toDateInputValue(new Date()),
-    };
-    const signature = JSON.stringify(payload);
-    if (expenseAttemptRef.current && expenseAttemptRef.current.signature !== signature) {
-      setDbMessage("Periksa transaksi sebelumnya lewat Refresh sebelum mengubah pengeluaran yang sedang diproses.");
-      return;
-    }
-    if (!expenseAttemptRef.current) expenseAttemptRef.current = { signature, requestId: crypto.randomUUID() };
-
-    if (supabase) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum mencatat pengeluaran.");
-        return;
-      }
-
-      const response = await fetch("/api/expenses", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ...payload, request_id: expenseAttemptRef.current.requestId }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal simpan pengeluaran: ${result.error || "Server error"}`);
-        if (response.status < 500) expenseAttemptRef.current = null;
-        return;
-      }
-
-      setExpenses((current) => [mapDbExpense(result.expense as DbExpense), ...current]);
-    } else {
-      const newExpense: Expense = {
-        id: makeLocalId(),
-        label: payload.label,
-        amount: payload.amount,
-        type: payload.type as Expense["type"],
-        date: payload.expense_date,
+      const payload = {
+        label: expenseForm.label.trim(),
+        amount: Number(expenseForm.amount),
+        type: expenseForm.type,
+        expense_date: toDateInputValue(new Date()),
       };
-      setExpenses((current) => [newExpense, ...current]);
-    }
+      const signature = JSON.stringify(payload);
+      if (expenseAttemptRef.current && expenseAttemptRef.current.signature !== signature) {
+        setDbMessage("Periksa transaksi sebelumnya lewat Refresh sebelum mengubah pengeluaran yang sedang diproses.");
+        return;
+      }
+      const retry = Boolean(expenseAttemptRef.current);
+      if (!expenseAttemptRef.current) expenseAttemptRef.current = { signature, requestId: crypto.randomUUID() };
 
-    setExpenseForm(emptyExpenseForm);
-    expenseAttemptRef.current = null;
-    setDbMessage(`Pengeluaran "${payload.label}" tercatat.`);
-    if (supabase) await refreshData();
+      if (supabase) {
+        const saved = await writeWorkspace<{ expense: DbExpense }>("expenses", "POST",
+          { ...payload, request_id: expenseAttemptRef.current.requestId },
+          ({ expense }) => ({ expenses: { insert: [expense] } }), retry);
+        if (!saved.ok) {
+          if (saved.status > 0 && saved.status < 500) expenseAttemptRef.current = null;
+          return;
+        }
+      } else {
+        const newExpense: Expense = {
+          id: makeLocalId(),
+          label: payload.label,
+          amount: payload.amount,
+          type: payload.type as Expense["type"],
+          date: payload.expense_date,
+        };
+        setExpenses((current) => [newExpense, ...current]);
+      }
+
+      setExpenseForm(emptyExpenseForm);
+      expenseAttemptRef.current = null;
+      setDbMessage(`Pengeluaran "${payload.label}" tercatat.`);
     } catch {
       setDbMessage("Hasil pengeluaran belum terkonfirmasi. Coba simpan data yang sama untuk memeriksa transaksi sebelumnya.");
     } finally {
       expenseBusyRef.current = false;
+      setSavingAction(null);
     }
   }
 
@@ -1699,27 +1684,11 @@ export default function ThriftHatInventoryApp() {
     const expense = expenses.find((item) => item.id === id);
     if (!expense || !window.confirm(`Hapus pengeluaran ${expense.label} sebesar ${formatRupiah(expense.amount)}?`)) return;
     if (supabase && !id.startsWith("local-")) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum menghapus pengeluaran.");
-        return;
-      }
-
-      const response = await fetch("/api/expenses", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ id }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal hapus pengeluaran: ${result.error || "Server error"}`);
-        return;
-      }
+      const saved = await writeWorkspace("expenses", "DELETE", { id }, () => ({ expenses: { remove: [id] } }));
+      if (!saved.ok) return;
+    } else {
+      setExpenses((current) => current.filter((e) => e.id !== id));
     }
-
-    setExpenses((current) => current.filter((e) => e.id !== id));
-    if (supabase) await refreshData();
     setDbMessage("Pengeluaran dihapus.");
   }
 
@@ -1781,7 +1750,7 @@ export default function ThriftHatInventoryApp() {
 
   async function uploadImageBlob(blob: Blob): Promise<string> {
     if (!supabase) throw new Error("Supabase belum dikonfigurasi.");
-    const token = await getAccessToken(supabase);
+    const token = await workspaceToken();
     if (!token) throw new Error("Login dulu sebelum upload foto.");
 
     const formData = new FormData();
@@ -1956,55 +1925,34 @@ export default function ThriftHatInventoryApp() {
     if (stockBusyRef.current) return false;
     stockBusyRef.current = true;
     try {
-    // If images array is provided, map each item to corresponding image
-    const newHats = items.map((item, index) => {
-      const itemImage = images.length > 0 ? (images[index] || null) : image;
-      return makeHat(item, itemImage);
-    });
-
-    if (supabase) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum menyimpan item.");
-        return false;
-      }
-
-      const rows = newHats.map((hat) => ({
-        code: hat.code,
-        name: hat.name,
-        cost_price: hat.costPrice,
-        stock_quantity: hat.stockQuantity,
-        status: hat.status,
-        sold_price: hat.soldPrice,
-        platform: hat.platform,
-        bought_at: hat.boughtAt,
-        sold_at: hat.soldAt,
-        image_url: hat.image,
-      }));
-
-      const response = await fetch("/api/hats", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ rows }),
+      const newHats = items.map((item, index) => {
+        const itemImage = images.length > 0 ? (images[index] || null) : image;
+        return makeHat(item, itemImage);
       });
-      const result = await response.json();
 
-      if (!response.ok) {
-        setDbMessage(`Gagal simpan: ${result.error || "Server error"}`);
-        return false;
+      if (supabase) {
+        const rows = newHats.map((hat) => ({
+          code: hat.code,
+          name: hat.name,
+          cost_price: hat.costPrice,
+          stock_quantity: hat.stockQuantity,
+          status: hat.status,
+          sold_price: hat.soldPrice,
+          platform: hat.platform,
+          bought_at: hat.boughtAt,
+          sold_at: hat.soldAt,
+          image_url: hat.image,
+        }));
+
+        const saved = await writeWorkspace<{ hats: DbHat[] }>("hats", "POST", { rows }, (result) =>
+          result.hats?.length === rows.length ? { hats: { insert: result.hats } } : null);
+        if (!saved.ok) return false;
+        setDbMessage(`${newHats.length} item tersimpan ke Supabase.`);
+      } else {
+        setHats((current) => [...newHats, ...current]);
       }
 
-      setHats((current) => [...(result.hats || []).map((row: DbHat) => mapDbHat(row)), ...current]);
-      setDbMessage(`${newHats.length} item tersimpan ke Supabase.`);
-    } else {
-      setHats((current) => [...newHats, ...current]);
-    }
-
-    if (supabase) await refreshData();
-    return true;
+      return true;
     } catch {
       setDbMessage("Hasil penyimpanan belum dapat dikonfirmasi. Refresh dan periksa stok sebelum menambah kembali.");
       return false;
@@ -2095,7 +2043,7 @@ export default function ThriftHatInventoryApp() {
       return;
     }
 
-    const receiptNumber = `INV-${hat.code}-${hat.soldAt.replaceAll("-", "")}-${hat.id.slice(0, 8).toUpperCase()}`;
+    const receiptNumber = `INV-${hat.soldAt.replaceAll("-", "")}-${hat.id.slice(0, 12).toUpperCase()}`;
     const logoUrl = `${window.location.origin}${logoSrc}`;
     const receiptWindow = window.open("", "_blank", "width=420,height=720");
 
@@ -2248,78 +2196,59 @@ export default function ThriftHatInventoryApp() {
     if (transactionBusyRef.current) return;
     transactionBusyRef.current = true;
     try {
-    setSavingAction(shouldPrintReceipt ? "sold-print" : "sold");
+      setSavingAction(shouldPrintReceipt ? "sold-print" : "sold");
 
-    const saleDetails = {
-      sold_price: Number(soldPrice),
-      platform,
-      sold_at: toDateInputValue(new Date()),
-    };
-    const signature = JSON.stringify({ id: soldModal.id, ...saleDetails });
-    if (saleAttemptRef.current && saleAttemptRef.current.signature !== signature) {
-      setDbMessage("Periksa hasil transaksi sebelumnya lewat Refresh sebelum mengubah data penjualan yang sedang diproses.");
-      return;
-    }
-    if (!saleAttemptRef.current) saleAttemptRef.current = { signature, requestId: crypto.randomUUID() };
-    const requestId = saleAttemptRef.current.requestId;
-
-    let inventoryHat: Hat = { ...soldModal, stockQuantity: soldModal.stockQuantity - 1 };
-    let soldHat: Hat = {
-      ...soldModal,
-      id: requestId,
-      code: inventoryCode(requestId),
-      stockQuantity: 0,
-      status: "SOLD",
-      soldPrice: saleDetails.sold_price,
-      platform: saleDetails.platform,
-      soldAt: saleDetails.sold_at,
-      inventoryHatId: soldModal.id,
-      createdAt: new Date().toISOString(),
-    };
-
-    if (supabase) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum update sold.");
-        setSavingAction(null);
+      const saleDetails = {
+        sold_price: Number(soldPrice),
+        platform,
+        sold_at: toDateInputValue(new Date()),
+      };
+      const signature = JSON.stringify({ id: soldModal.id, ...saleDetails });
+      if (saleAttemptRef.current && saleAttemptRef.current.signature !== signature) {
+        setDbMessage("Periksa hasil transaksi sebelumnya lewat Refresh sebelum mengubah data penjualan yang sedang diproses.");
         return;
       }
+      const retry = Boolean(saleAttemptRef.current);
+      if (!saleAttemptRef.current) saleAttemptRef.current = { signature, requestId: crypto.randomUUID() };
+      const requestId = saleAttemptRef.current.requestId;
 
-      const response = await fetch("/api/hats", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ id: soldModal.id, action: "SELL", sale: saleDetails, request_id: requestId }),
-      });
-      const result = await response.json();
+      let inventoryHat: Hat = { ...soldModal, stockQuantity: soldModal.stockQuantity - 1 };
+      let soldHat: Hat = {
+        ...soldModal,
+        id: requestId,
+        code: inventoryCode(requestId),
+        stockQuantity: 0,
+        status: "SOLD",
+        soldPrice: saleDetails.sold_price,
+        platform: saleDetails.platform,
+        soldAt: saleDetails.sold_at,
+        inventoryHatId: soldModal.id,
+        createdAt: new Date().toISOString(),
+      };
 
-      if (!response.ok) {
-        setDbMessage(`Gagal update sold: ${result.error || "Server error"}`);
-        if (response.status < 500) saleAttemptRef.current = null;
-        setSavingAction(null);
-        return;
+      if (supabase) {
+        const saved = await writeWorkspace<{ inventoryHat: DbHat; sale: DbHat }>("hats", "PATCH",
+          { id: soldModal.id, action: "SELL", sale: saleDetails, request_id: requestId },
+          ({ inventoryHat, sale }) => ({ hats: { update: [inventoryHat], insert: [sale] } }), retry);
+        if (!saved.ok) {
+          if (saved.status > 0 && saved.status < 500) saleAttemptRef.current = null;
+          return;
+        }
+        inventoryHat = mapDbHat(saved.data.inventoryHat);
+        soldHat = mapDbHat(saved.data.sale);
+      } else {
+        setHats((current) => [soldHat, ...current.map((hat) => (hat.id === soldModal.id ? inventoryHat : hat))]);
       }
 
-      inventoryHat = mapDbHat(result.inventoryHat as DbHat);
-      soldHat = mapDbHat(result.sale as DbHat);
-      setDbMessage(`Penjualan tersimpan. Sisa stok ${inventoryHat.stockQuantity}.`);
-    } else {
-      setDbMessage(`Penjualan tersimpan. Sisa stok ${inventoryHat.stockQuantity}.`);
-    }
+      setDbMessage(`Penjualan tersimpan. Sisa stok saat transaksi ${inventoryHat.stockQuantity}.`);
+      setSoldModal(null);
+      saleAttemptRef.current = null;
+      setSoldPrice("");
+      setPlatform("Shopee");
 
-    setHats((current) => [soldHat, ...current.map((hat) => (hat.id === soldModal.id ? inventoryHat : hat))]);
-    setSoldModal(null);
-    saleAttemptRef.current = null;
-    setSoldPrice("");
-    setPlatform("Shopee");
-    setSavingAction(null);
-
-    if (shouldPrintReceipt) {
-      printReceipt(soldHat);
-    }
-    if (supabase) await refreshData();
+      if (shouldPrintReceipt) {
+        printReceipt(soldHat);
+      }
     } catch {
       setDbMessage("Hasil transaksi belum dapat dikonfirmasi. Coba simpan lagi dengan data yang sama untuk memeriksa transaksi sebelumnya.");
     } finally {
@@ -2330,40 +2259,21 @@ export default function ThriftHatInventoryApp() {
 
   async function deleteHat(hat: Hat) {
     if (!canUseFinancialData || !canManageReportActions) return;
-    const confirmed = window.confirm(`Hapus ${hat.code} - ${hat.name} dari stok?`);
+    const confirmed = window.confirm(`Hapus ${displayInventoryCode(hat.code)} - ${hat.name} dari stok?`);
     if (!confirmed) return;
 
     setDeletingId(hat.id);
 
     if (supabase && !hat.id.startsWith("demo-") && !hat.id.startsWith("local-")) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum hapus item.");
-        setDeletingId(null);
-        return;
-      }
-
-      const response = await fetch("/api/hats", {
-        method: "DELETE",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ id: hat.id }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal hapus item: ${result.error || "Server error"}`);
-        setDeletingId(null);
-        return;
-      }
+      const saved = await writeWorkspace("hats", "DELETE", { id: hat.id }, () => ({ hats: { remove: [hat.id] } }));
+      setDeletingId(null);
+      if (!saved.ok) return;
+    } else {
+      setHats((current) => current.filter((item) => item.id !== hat.id));
     }
 
-    setHats((current) => current.filter((item) => item.id !== hat.id));
-    setDbMessage(`${hat.code} dihapus dari stok.`);
+    setDbMessage(`${displayInventoryCode(hat.code)} dihapus dari stok.`);
     setDeletingId(null);
-    if (supabase) await refreshData();
   }
 
   function openEditModal(hat: Hat) {
@@ -2390,44 +2300,20 @@ export default function ThriftHatInventoryApp() {
     };
 
     if (supabase && !editModal.id.startsWith("demo-") && !editModal.id.startsWith("local-")) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum edit item.");
-        setSavingAction(null);
-        return;
-      }
-
-      const response = await fetch("/api/hats", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ id: editModal.id, updates, expected_stock_quantity: editModal.stockQuantity }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal edit item: ${result.error || "Server error"}`);
-        setSavingAction(null);
-        return;
-      }
+      const saved = await writeWorkspace<{ hat: DbHat }>("hats", "PATCH",
+        { id: editModal.id, updates, expected_stock_quantity: editModal.stockQuantity },
+        ({ hat }) => ({ hats: { update: [hat] } }));
+      setSavingAction(null);
+      if (!saved.ok) return;
+    } else {
+      const editedHat: Hat = { ...editModal, name: updates.name, costPrice: updates.cost_price,
+        stockQuantity: updates.stock_quantity, image: updates.image_url };
+      setHats((current) => current.map((hat) => (hat.id === editModal.id ? editedHat : hat)));
     }
-
-    const editedHat: Hat = {
-      ...editModal,
-      name: updates.name,
-      costPrice: updates.cost_price,
-      stockQuantity: updates.stock_quantity,
-      image: updates.image_url,
-    };
-
-    setHats((current) => current.map((hat) => (hat.id === editModal.id ? editedHat : hat)));
     setDbMessage(`${editModal.code} berhasil diperbarui.`);
     setEditModal(null);
     setEditForm(emptyForm);
     setSavingAction(null);
-    if (supabase) await refreshData();
   }
 
   function openReportEditModal(hat: Hat) {
@@ -2461,47 +2347,19 @@ export default function ThriftHatInventoryApp() {
     };
 
     if (supabase && !reportEditModal.id.startsWith("demo-") && !reportEditModal.id.startsWith("local-")) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum edit laporan.");
-        setSavingAction(null);
-        return;
-      }
-
-      const response = await fetch("/api/hats", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ id: reportEditModal.id, updates, requireOwner: true }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal edit laporan: ${result.error || "Server error"}`);
-        setSavingAction(null);
-        return;
-      }
+      const saved = await writeWorkspace<{ hat: DbHat }>("hats", "PATCH",
+        { id: reportEditModal.id, updates, requireOwner: true }, ({ hat }) => ({ hats: { update: [hat] } }));
+      setSavingAction(null);
+      if (!saved.ok) return;
+    } else {
+      setHats((current) => current.map((hat) => hat.id === reportEditModal.id
+        ? { ...hat, soldPrice: updates.sold_price, platform: updates.platform, soldAt: updates.sold_at }
+        : hat));
     }
-
-    setHats((current) =>
-      current.map((hat) =>
-        hat.id === reportEditModal.id
-          ? {
-              ...hat,
-              soldPrice: updates.sold_price,
-              platform: updates.platform,
-              soldAt: updates.sold_at,
-            }
-          : hat
-      )
-    );
     setDbMessage(`Laporan ${reportEditModal.code} berhasil diperbarui.`);
     setReportEditModal(null);
     setReportForm(emptyReportForm);
     setSavingAction(null);
-    if (supabase) await refreshData();
   }
 
   async function cancelReportSale(hat: Hat) {
@@ -2511,75 +2369,43 @@ export default function ThriftHatInventoryApp() {
       return;
     }
 
-    const confirmed = window.confirm(`Retur ${hat.code} - ${hat.name}? Stok barang akan bertambah 1 dan transaksi ini dihapus dari laporan.`);
-    if (!confirmed) return;
     if (transactionBusyRef.current) return;
     transactionBusyRef.current = true;
     try {
-    if (!returnAttemptsRef.current.has(hat.id)) returnAttemptsRef.current.set(hat.id, crypto.randomUUID());
+      const retry = returnAttemptsRef.current.has(hat.id);
+      if (!retry) returnAttemptsRef.current.set(hat.id, crypto.randomUUID());
 
-    setSavingAction("report-cancel");
+      setSavingAction("report-cancel");
 
-    let restoredInventory: Hat | null = null;
-    let removedSaleId: string | null = hat.inventoryHatId ? hat.id : null;
-
-    if (supabase && !hat.id.startsWith("demo-") && !hat.id.startsWith("local-")) {
-      const token = await getAccessToken(supabase);
-      if (!token) {
-        setDbMessage("Login Supabase dulu sebelum hapus laporan.");
-        setSavingAction(null);
-        return;
+      if (supabase && !hat.id.startsWith("demo-") && !hat.id.startsWith("local-")) {
+        const saved = await writeWorkspace<{ inventoryHat: DbHat; removedSaleId: string | null }>("hats", "PATCH",
+          { id: hat.id, action: "RETURN", request_id: returnAttemptsRef.current.get(hat.id) },
+          ({ inventoryHat, removedSaleId }) => ({
+            hats: { update: [inventoryHat], remove: removedSaleId ? [removedSaleId] : [] },
+          }), retry);
+        if (!saved.ok) return;
+      } else if (hat.inventoryHatId) {
+        const source = hats.find((item) => item.id === hat.inventoryHatId && item.status === "AVAILABLE");
+        if (!source) {
+          setDbMessage("Barang asal transaksi tidak ditemukan.");
+          return;
+        }
+        setHats((current) => current.filter((item) => item.id !== hat.id)
+          .map((item) => item.id === source.id ? { ...item, stockQuantity: item.stockQuantity + 1 } : item));
+      } else {
+        const restoredInventory: Hat = {
+          ...hat,
+          status: "AVAILABLE",
+          stockQuantity: 1,
+          soldPrice: null,
+          platform: "",
+          soldAt: null,
+        };
+        setHats((current) => current.map((item) => item.id === hat.id ? restoredInventory : item));
       }
-
-      const response = await fetch("/api/hats", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ id: hat.id, action: "RETURN", request_id: returnAttemptsRef.current.get(hat.id) }),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        setDbMessage(`Gagal hapus laporan: ${result.error || "Server error"}`);
-        setSavingAction(null);
-        return;
-      }
-
-      restoredInventory = mapDbHat(result.inventoryHat as DbHat);
-      removedSaleId = result.removedSaleId ? String(result.removedSaleId) : null;
-    } else if (hat.inventoryHatId) {
-      const source = hats.find((item) => item.id === hat.inventoryHatId && item.status === "AVAILABLE");
-      if (!source) {
-        setDbMessage("Barang asal transaksi tidak ditemukan.");
-        setSavingAction(null);
-        return;
-      }
-      restoredInventory = { ...source, stockQuantity: source.stockQuantity + 1 };
-    } else {
-      restoredInventory = {
-        ...hat,
-        status: "AVAILABLE",
-        stockQuantity: 1,
-        soldPrice: null,
-        platform: "",
-        soldAt: null,
-      };
-    }
-
-    setHats((current) => {
-      if (!restoredInventory) return current;
-      if (removedSaleId) {
-        return current
-          .filter((item) => item.id !== removedSaleId)
-          .map((item) => (item.id === restoredInventory.id ? restoredInventory : item));
-      }
-      return current.map((item) => (item.id === restoredInventory.id ? restoredInventory : item));
-    });
-    setDbMessage(`Retur ${hat.code} berhasil. Stok bertambah 1 dan transaksi dihapus dari laporan.`);
-    setSavingAction(null);
-    if (supabase) await refreshData();
+      returnAttemptsRef.current.delete(hat.id);
+      setReportCancelModal(null);
+      setDbMessage(`Retur ${displayInventoryCode(hat.code)} berhasil. Stok bertambah 1 dan transaksi dihapus dari laporan.`);
     } catch {
       setDbMessage("Hasil retur belum dapat dikonfirmasi. Refresh atau coba retur yang sama; stok tidak akan ditambah dua kali.");
     } finally {
@@ -2626,8 +2452,7 @@ export default function ThriftHatInventoryApp() {
     };
 
     if (supabase) {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
+      const token = await workspaceToken();
       if (!token) {
         setDbMessage("Login Supabase dulu sebelum membuat user.");
         setSavingAction(null);
@@ -2692,8 +2517,7 @@ export default function ThriftHatInventoryApp() {
     setDeletingUserId(user.id);
 
     if (supabase && !user.id.startsWith("demo-") && !user.id.startsWith("local-")) {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
+      const token = await workspaceToken();
       if (!token) {
         setDbMessage("Login Supabase dulu sebelum menghapus user.");
         setDeletingUserId(null);
@@ -2732,7 +2556,7 @@ export default function ThriftHatInventoryApp() {
     const normalizedQuery = reportQuery.trim().toLowerCase();
     const reportHats = soldHats
       .filter((hat) => range.isAll || Boolean(hat.soldAt && hat.soldAt >= range.start && hat.soldAt <= range.end))
-      .filter((hat) => !normalizedQuery || `${hat.code} ${hat.name} ${hat.platform}`.toLowerCase().includes(normalizedQuery))
+      .filter((hat) => !normalizedQuery || `${hat.code} ${displayInventoryCode(hat.code)} ${hat.name} ${hat.platform}`.toLowerCase().includes(normalizedQuery))
       .sort(compareSalesNewestFirst);
     const revenue = reportHats.reduce((sum, hat) => sum + (hat.soldPrice || 0), 0);
     const cost = reportHats.reduce((sum, hat) => sum + hat.costPrice, 0);
@@ -3078,7 +2902,7 @@ export default function ThriftHatInventoryApp() {
         email={email}
         password={password}
         loading={loading}
-        message={message}
+        message={message || sessionMessage}
         onEmailChange={setEmail}
         onPasswordChange={setPassword}
         onSubmit={handleAuth}
@@ -3098,6 +2922,7 @@ export default function ThriftHatInventoryApp() {
 
   function changeView(view: ViewKey) {
     setActiveView(view);
+    if (view === "users") void loadUsers().catch(() => setDbMessage("Daftar user gagal dimuat. Coba Refresh."));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -3111,6 +2936,10 @@ export default function ThriftHatInventoryApp() {
 
   return (
     <div className={`${darkMode ? "dark" : ""} min-h-screen bg-slate-100 text-slate-950 transition-colors duration-300`}>
+      {writeError && <div role="alert" className="fixed inset-x-3 top-3 z-[100] mx-auto flex max-w-lg items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 shadow-lg">
+        <p className="flex-1">{writeError}</p>
+        <button type="button" className="rounded-lg px-2 py-1 font-bold" onClick={() => setWriteError("")}>Tutup</button>
+      </div>}
       <header
         className={`fixed inset-x-0 top-0 z-40 border-b border-slate-200 bg-white/95 shadow-sm backdrop-blur transition-transform duration-300 lg:hidden ${
           mobileNavVisible ? "translate-y-0" : "-translate-y-full"
@@ -3138,7 +2967,7 @@ export default function ThriftHatInventoryApp() {
               </button>
               <button
                 type="button"
-                onClick={refreshData}
+                onClick={manualRefresh}
                 disabled={!supabase || dataLoading}
                 title="Refresh"
                 aria-label="Refresh data"
@@ -3215,7 +3044,7 @@ export default function ThriftHatInventoryApp() {
               {darkMode ? <Sun size={16} /> : <Moon size={16} />}
               {darkMode ? "Mode Terang" : "Mode Gelap"}
             </Button>
-            <Button variant="secondary" onClick={refreshData} disabled={!supabase || dataLoading}>
+            <Button variant="secondary" onClick={manualRefresh} disabled={!supabase || dataLoading}>
               <RefreshCw size={16} />
               {dataLoading ? "Loading..." : "Refresh"}
             </Button>
@@ -3236,7 +3065,9 @@ export default function ThriftHatInventoryApp() {
               </div>
             </Panel>
           ) : <>
-          {dataCheckedAt && <p className="text-xs text-slate-500" role="status">Data lengkap diperiksa {new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(dataCheckedAt))}. Gunakan Refresh untuk melihat perubahan dari perangkat lain.</p>}
+          {dataCheckedAt && <p className="text-xs text-slate-500" role="status">{needsFullCheck
+            ? "Perubahan tersimpan. Data lengkap akan diperiksa saat membuka laporan, keuangan, atau dashboard."
+            : `Data lengkap diperiksa ${new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(dataCheckedAt))}. Gunakan Refresh untuk melihat perubahan dari perangkat lain.`}</p>}
           {canManageReportActions && <Button variant="secondary" onClick={() => void downloadDataBackup()} disabled={!canUseFinancialData}>
             <ArrowDownCircle size={16} /> Unduh Cadangan Lengkap
           </Button>}
@@ -3508,10 +3339,12 @@ export default function ThriftHatInventoryApp() {
                   <p className="text-sm font-bold text-slate-900">Laporan stok dan penjualan</p>
                   <p className="mt-1 text-xs leading-5 text-slate-500">Unduh data untuk analisis stok cepat keluar, stok mandek, dan penjualan.</p>
                 </div>
-                <Button variant="secondary" disabled={!canUseFinancialData || !hats.length} onClick={() => {
+                <Button variant="secondary" disabled={!canUseFinancialData || !hats.length} onClick={async () => {
                   if (!canUseFinancialData) return;
+                  const fresh = needsFullCheck ? await refreshData() : null;
+                  if (needsFullCheck && !fresh) return;
                   const today = new Date().toLocaleDateString("sv-SE");
-                  const file = new Blob([createStockReport(hats, today)], { type: "text/csv;charset=utf-8" });
+                  const file = new Blob([createStockReport(fresh ? fresh.hats.map(mapDbHat) : hats, today)], { type: "text/csv;charset=utf-8" });
                   const url = URL.createObjectURL(file);
                   const link = document.createElement("a");
                   link.href = url;
@@ -3558,7 +3391,7 @@ export default function ThriftHatInventoryApp() {
                           {stockView === "list" && <StatusBadge status={hat.status} />}
                         </div>
                         <div className="mt-2 flex flex-wrap gap-2 text-xs font-semibold text-slate-500">
-                          <span className="max-w-full break-all rounded-full bg-slate-100 px-3 py-1">{hat.code}</span>
+                          <span className="max-w-full break-all rounded-full bg-slate-100 px-3 py-1">{displayInventoryCode(hat.code)}</span>
                           <span className="rounded-full bg-slate-100 px-3 py-1">Modal: {formatRupiah(hat.costPrice)}</span>
                           <span className="rounded-full bg-cyan-50 px-3 py-1 text-cyan-700">Jumlah stok: {hat.stockQuantity}</span>
                         </div>
@@ -4079,8 +3912,8 @@ export default function ThriftHatInventoryApp() {
                         <option value="savings_withdraw">Tarik Tabungan</option>
                       </optgroup>
                     </select>
-                    <Button onClick={() => void addExpense()} disabled={!expenseForm.label.trim() || !expenseForm.amount} className="h-11">
-                      + Catat
+                    <Button onClick={() => void addExpense()} disabled={savingAction === "expense" || !expenseForm.label.trim() || !expenseForm.amount} className="h-11">
+                      {savingAction === "expense" ? "Menyimpan..." : "+ Catat"}
                     </Button>
                   </div>
                   <p className="mt-2 text-xs leading-5 text-slate-500">
@@ -4781,7 +4614,7 @@ export default function ThriftHatInventoryApp() {
                     <article key={hat.id} className="rounded-xl border border-slate-200 bg-white p-4">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <p className="break-all text-xs font-bold text-slate-400">{hat.code}</p>
+                          <p className="break-all text-xs font-bold text-slate-400">{displayInventoryCode(hat.code)}</p>
                           <h3 className="mt-1 line-clamp-2 font-black leading-snug text-slate-950">{hat.name}</h3>
                           <p className="mt-1 text-xs font-semibold text-slate-400">{hat.platform || "-"}</p>
                           <p className="mt-1 text-xs font-bold text-cyan-700">{formatSaleDateTime(hat)}</p>
@@ -4797,7 +4630,7 @@ export default function ThriftHatInventoryApp() {
                               </Button>
                               <Button
                                 variant="secondary"
-                                onClick={() => void cancelReportSale(hat)}
+                                onClick={() => setReportCancelModal(hat)}
                                 disabled={savingAction === "report-cancel"}
                                 className="h-9 px-3"
                                 title="Hapus laporan"
@@ -4849,7 +4682,7 @@ export default function ThriftHatInventoryApp() {
                     <tbody className="divide-y divide-slate-100 bg-white">
                       {filteredReportHats.map((hat) => (
                         <tr key={hat.id}>
-                          <td className="max-w-40 break-all px-4 py-4 font-semibold text-slate-500">{hat.code}</td>
+                          <td className="max-w-40 break-all px-4 py-4 font-semibold text-slate-500">{displayInventoryCode(hat.code)}</td>
                           <td className="px-4 py-4">
                             <p className="font-bold text-slate-950">{hat.name}</p>
                             <p className="mt-1 text-xs text-slate-400">{hat.platform || "-"}</p>
@@ -4873,7 +4706,7 @@ export default function ThriftHatInventoryApp() {
                                   <Pencil size={15} />
                                   Edit
                                 </Button>
-                                <Button variant="secondary" onClick={() => void cancelReportSale(hat)} disabled={savingAction === "report-cancel"} className="h-9 px-3">
+                                <Button variant="secondary" onClick={() => setReportCancelModal(hat)} disabled={savingAction === "report-cancel"} className="h-9 px-3">
                                   <Trash2 size={15} />
                                   Hapus
                                 </Button>
@@ -5127,6 +4960,20 @@ export default function ThriftHatInventoryApp() {
               </div>
             </div>
           </motion.div>
+        </div>
+      )}
+
+      {reportCancelModal && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/50 p-4 backdrop-blur-sm">
+          <div role="dialog" aria-modal="true" aria-labelledby="return-title" aria-describedby="return-description" className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 id="return-title" className="text-xl font-black text-slate-950">Hapus transaksi penjualan?</h3>
+            <p className="mt-3 break-words text-sm font-bold text-slate-700">{displayInventoryCode(reportCancelModal.code)} — {reportCancelModal.name}</p>
+            <p id="return-description" className="mt-3 text-sm leading-6 text-slate-600">Transaksi ini akan diretur dan dihapus dari laporan. Stok barang akan bertambah 1 dan perhitungan penjualan ikut berubah.</p>
+            <div className="mt-5 flex justify-end gap-2">
+              <Button variant="secondary" disabled={savingAction === "report-cancel"} onClick={() => setReportCancelModal(null)}>Batal</Button>
+              <Button disabled={savingAction === "report-cancel"} onClick={() => void cancelReportSale(reportCancelModal)}>{savingAction === "report-cancel" ? "Memproses..." : "Ya, retur transaksi"}</Button>
+            </div>
+          </div>
         </div>
       )}
 
