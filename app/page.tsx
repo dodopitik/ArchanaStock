@@ -1387,8 +1387,8 @@ function InventoryWorkspace({ user, sessionMessage }: { user: SessionUser | null
     const controller = new AbortController();
     const id = dataRequestRef.current.id + 1;
     dataRequestRef.current = { id, controller };
-    snapshotRef.current = null;
-    setDataReady(false);
+    // Keep the last complete snapshot visible while reconciling in the background.
+    // Writes and report exports remain guarded by canUseFinancialData.
     setDataError("");
     setDataLoading(true);
     try {
@@ -1419,7 +1419,7 @@ function InventoryWorkspace({ user, sessionMessage }: { user: SessionUser | null
     changes: (result: R) => WorkspaceChanges | null, retry = false,
   ): Promise<{ ok: true; data: R } | { ok: false; status: number }> {
     const base = snapshotRef.current;
-    if (writeBusy.current || !base) {
+    if (writeBusy.current || dataLoading || !base) {
       setDbMessage("Tunggu proses sebelumnya selesai, lalu coba lagi.");
       return { ok: false, status: 0 };
     }
@@ -3033,8 +3033,10 @@ function InventoryWorkspace({ user, sessionMessage }: { user: SessionUser | null
             <div className="flex items-start gap-2">
               <Database className="mt-0.5 shrink-0" size={16} />
               <div>
-                <p className="text-sm font-bold">{isSupabaseConfigured ? "Database" : "Demo"}</p>
-                <p className="mt-1 text-xs leading-5 text-cyan-800">{dbMessage}</p>
+                <p className="flex items-center gap-2 text-sm font-bold">{isSupabaseConfigured ? "Database" : "Demo"}
+                  {dataLoading && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}
+                </p>
+                <p role={dataError ? "alert" : "status"} aria-live="polite" className="mt-1 text-xs leading-5 text-cyan-800">{dataLoading ? (dataReady ? "Menyinkronkan data..." : "Memuat data...") : dbMessage}</p>
               </div>
             </div>
           </div>
@@ -3056,15 +3058,20 @@ function InventoryWorkspace({ user, sessionMessage }: { user: SessionUser | null
         </aside>
 
         <main className="min-w-0 space-y-5">
-          {!canUseFinancialData ? (
-            <Panel className="p-6" >
-              <div role={dataError ? "alert" : "status"} aria-live="polite">
-                <h2 className="text-lg font-black text-slate-950">{dataError ? "Data belum berhasil dimuat lengkap" : "Memuat dan memeriksa seluruh data"}</h2>
-                <p className="mt-2 text-sm text-slate-600">{dataError || "Stok, penjualan, dan pengeluaran sedang disiapkan. Laporan tersedia setelah pemeriksaan selesai."}</p>
-                {dataError && <Button variant="secondary" className="mt-4" onClick={() => void refreshData()}>Coba muat ulang</Button>}
-              </div>
-            </Panel>
-          ) : <>
+          <div className="flex items-start gap-2 rounded-xl border border-cyan-100 bg-cyan-50 p-3 text-cyan-950 lg:hidden">
+            <Database size={16} className="mt-0.5 shrink-0" />
+            <div>
+              <p className="flex items-center gap-2 text-sm font-bold">{isSupabaseConfigured ? "Database" : "Demo"}
+                {dataLoading && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}
+              </p>
+              <p role={dataError ? "alert" : "status"} aria-live="polite" className="mt-1 text-xs leading-5 text-cyan-800">{dataLoading ? (dataReady ? "Menyinkronkan data..." : "Memuat data...") : dbMessage}</p>
+            </div>
+          </div>
+          {dataError && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+            <p className="flex-1">{dataReady ? `Sinkronisasi gagal. Data terakhir tetap ditampilkan. ${dataError}` : dataError}</p>
+            <Button variant="secondary" disabled={dataLoading} onClick={() => void refreshData()}>Coba muat ulang</Button>
+          </div>}
+          {dataReady && <>
           {dataCheckedAt && <p className="text-xs text-slate-500" role="status">{needsFullCheck
             ? "Perubahan tersimpan. Data lengkap akan diperiksa saat membuka laporan, keuangan, atau dashboard."
             : `Data lengkap diperiksa ${new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(dataCheckedAt))}. Gunakan Refresh untuk melihat perubahan dari perangkat lain.`}</p>}
